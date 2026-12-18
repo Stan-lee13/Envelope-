@@ -13,3 +13,8 @@ export { treasuryMeaning, treasuryMode } from "./policy";
 export type { TreasuryMode } from "./policy";
 export { assertInterRailTransfer, interRailRefusal, planInterRailTransfer, refuseInterRailTransfer } from "./inter-rail";
 export type { InterRailDecision, InterRailRequest, RailSide } from "./inter-rail";
+export {
+  assetBalanceOf, assetBalancesFor, assetRows, describeAtomic, ensureLedgerAccount, fundAssetAccount, journalEntriesFor, journalPostingsFor,
+  postJournalEntry, provisionAssetAccount, reconcileAssetJournal, releaseAssetReserve, reserveAsset, reverseJournalEntry, transferAsset, unbalancedAssets,
+} from "./journal";
+export type { AssetBalanceView, JournalFinding, JournalInput, JournalReconciliation, LedgerAccountSpec, PostedEntry, PostingRequest, ProvisionedAccount } from "./journal";

@@ -134,6 +134,13 @@
       "when": 1796774400000,
       "tag": "0018_concordium_identity",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1796950000000,
+      "tag": "0019_multi_asset_foundation",
+      "breakpoints": true
     }
   ]
 }

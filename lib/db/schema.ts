@@ -5,7 +5,7 @@
  * Money is always integer minor units.
  */
 import { sql } from "drizzle-orm";
-import { bigint, bigserial, boolean, foreignKey, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
+import { bigint, bigserial, boolean, check, foreignKey, index, integer, jsonb, numeric, pgTable, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
 import type { Block, Caps, SignedAccount, SignedCard, SignedCharge, SignedPromise, SignedSpend, SignedTransfer, Violation } from "../envelope/core";
 
 const ts = (name: string) => timestamp(name, { withTimezone: true, mode: "date" });
@@ -838,6 +838,140 @@ export const concordiumPayments = pgTable("concordium_payments", {
   index("concordium_payments_status").on(t.status, t.createdAt),
 ]);
 
+// ---------------------------------------------------------------------------
+// Multi-asset financial foundation (Phase 1).
+//
+// Additive to every existing table: the PayPal/USD path (`roots`, `blocks`, `spends`, `ledger`,
+// `position_entries`, receipts) is untouched. These tables add a canonical asset registry, asset-specific
+// ownership balances, a chart of accounts and an immutable double-entry journal. See
+// docs/MULTI_ASSET_ARCHITECTURE.md and docs/ACCOUNTING_INVARIANTS.md.
+// ---------------------------------------------------------------------------
+
+export const ASSET_CATEGORIES_DB = ["fiat", "stablecoin", "native"] as const;
+export const ASSET_STATUSES_DB = ["supported", "restricted", "unsupported"] as const;
+export const LEDGER_ACCOUNT_TYPES = ["asset", "liability", "equity", "income", "expense", "clearing"] as const;
+export type LedgerAccountType = (typeof LEDGER_ACCOUNT_TYPES)[number];
+export const BALANCE_OWNER_KINDS = ["organization", "agent"] as const;
+export type BalanceOwnerKind = (typeof BALANCE_OWNER_KINDS)[number];
+export const BALANCE_BUCKETS = ["available", "reserved", "pending", "frozen"] as const;
+export type BalanceBucket = (typeof BALANCE_BUCKETS)[number];
+export const JOURNAL_KINDS = ["funding", "payout", "transfer", "conversion", "fee", "adjustment", "reversal", "reserve", "release"] as const;
+export type JournalKind = (typeof JOURNAL_KINDS)[number];
+
+/**
+ * The canonical asset registry, seeded from `lib/assets/registry.ts`. The code table is the source of truth;
+ * a test asserts the rows match it. `id` is immutable; `canonical` is unique, so two symbols that look alike
+ * cannot be confused, and a network/contract mismatch is a different row or no row at all.
+ */
+export const assets = pgTable("assets", {
+  id: text("id").primaryKey(),
+  category: text("category", { enum: ASSET_CATEGORIES_DB }).notNull(),
+  canonical: text("canonical").notNull().unique(),
+  symbol: text("symbol").notNull(),
+  name: text("name").notNull(),
+  chainId: text("chain_id"),
+  mint: text("mint"),
+  tokenStandard: text("token_standard"),
+  decimals: integer("decimals").notNull(),
+  issuer: text("issuer"),
+  status: text("status", { enum: ASSET_STATUSES_DB }).notNull().default("supported"),
+  deposits: boolean("deposits").notNull().default(false),
+  withdrawals: boolean("withdrawals").notNull().default(false),
+  convertible: boolean("convertible").notNull().default(false),
+  providers: jsonb("providers").$type<string[]>().notNull().default([]),
+  riskClass: text("risk_class").notNull(),
+  restrictedJurisdictions: jsonb("restricted_jurisdictions").$type<string[] | null>(),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [
+  index("assets_category").on(t.category, t.status),
+  check("assets_decimals_range", sql`${t.decimals} >= 0 and ${t.decimals} <= 36`),
+]);
+
+/**
+ * Chart of accounts for the asset journal. Each account belongs to one organization and holds exactly one
+ * asset. Owner-mapped liability accounts (owner_kind/owner_id/bucket) back the materialised `asset_balances`
+ * rows; asset, clearing, income and expense accounts carry the other side of each entry.
+ */
+export const ledgerAccounts = pgTable("ledger_accounts", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id),
+  /** Stable per-organization code, e.g. "liability:agent:<key>:available:stablecoin:USDC:solana". */
+  code: text("code").notNull(),
+  name: text("name").notNull(),
+  type: text("type", { enum: LEDGER_ACCOUNT_TYPES }).notNull(),
+  assetId: text("asset_id").notNull().references(() => assets.id),
+  ownerKind: text("owner_kind", { enum: BALANCE_OWNER_KINDS }),
+  ownerId: text("owner_id"),
+  bucket: text("bucket", { enum: BALANCE_BUCKETS }),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("ledger_accounts_org_code").on(t.orgId, t.code),
+  uniqueIndex("ledger_accounts_id_asset").on(t.id, t.assetId),
+  index("ledger_accounts_org_asset").on(t.orgId, t.assetId),
+  index("ledger_accounts_owner").on(t.orgId, t.ownerKind, t.ownerId, t.assetId),
+  check("ledger_accounts_owner_complete", sql`(${t.ownerKind} is null and ${t.ownerId} is null and ${t.bucket} is null) or (${t.ownerKind} is not null and ${t.ownerId} is not null and ${t.bucket} is not null and ${t.type} = 'liability')`),
+]);
+
+/**
+ * Materialised asset balances per organization, owner (organization or agent), and asset. Every bucket is an
+ * exact atomic-unit integer string. The journal is the source of truth: `reconcileAssetJournal` proves each row
+ * equals the postings on its owner accounts. Buckets can never go negative (service check + SQL check).
+ */
+export const assetBalances = pgTable("asset_balances", {
+  id: bigserial("id", { mode: "number" }).primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id),
+  ownerKind: text("owner_kind", { enum: BALANCE_OWNER_KINDS }).notNull(),
+  ownerId: text("owner_id").notNull(),
+  assetId: text("asset_id").notNull().references(() => assets.id),
+  availableAtomic: numeric("available_atomic", { precision: 78, scale: 0 }).notNull().default("0"),
+  reservedAtomic: numeric("reserved_atomic", { precision: 78, scale: 0 }).notNull().default("0"),
+  pendingAtomic: numeric("pending_atomic", { precision: 78, scale: 0 }).notNull().default("0"),
+  frozenAtomic: numeric("frozen_atomic", { precision: 78, scale: 0 }).notNull().default("0"),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("asset_balances_owner_asset").on(t.orgId, t.ownerKind, t.ownerId, t.assetId),
+  index("asset_balances_org_asset").on(t.orgId, t.assetId),
+  check("asset_balances_non_negative", sql`${t.availableAtomic} >= 0 and ${t.reservedAtomic} >= 0 and ${t.pendingAtomic} >= 0 and ${t.frozenAtomic} >= 0`),
+]);
+
+/** One journal entry (a balanced set of postings). Immutable: corrections are reversal entries. */
+export const journalEntries = pgTable("journal_entries", {
+  id: bigserial("id", { mode: "number" }).primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id),
+  kind: text("kind", { enum: JOURNAL_KINDS }).notNull(),
+  /** Domain reference. Unique per organization and kind, so the same event is posted once. */
+  ref: text("ref").notNull(),
+  description: text("description").notNull().default(""),
+  /** SHA-256 of the sorted postings; a repeat with the same ref but different content is refused. */
+  fingerprint: text("fingerprint").notNull(),
+  /** Set on a reversal entry: the entry it negates. An entry can be reversed at most once. */
+  reversesEntryId: bigint("reverses_entry_id", { mode: "number" }),
+  metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("journal_entries_ref_once").on(t.orgId, t.kind, t.ref),
+  index("journal_entries_org").on(t.orgId, t.createdAt),
+]);
+
+/** One posting line. Signed atomic units: debit positive, credit negative. Asset must match the account's asset. */
+export const journalPostings = pgTable("journal_postings", {
+  id: bigserial("id", { mode: "number" }).primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id),
+  entryId: bigint("entry_id", { mode: "number" }).notNull().references(() => journalEntries.id),
+  accountId: text("account_id").notNull().references(() => ledgerAccounts.id),
+  assetId: text("asset_id").notNull().references(() => assets.id),
+  /** Signed decimal integer string. Never zero; never a float. */
+  atomic: numeric("atomic", { precision: 78, scale: 0 }).notNull(),
+  memo: text("memo").notNull().default(""),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [
+  index("journal_postings_entry").on(t.entryId),
+  index("journal_postings_account").on(t.accountId),
+  // The account and the posting must name the same asset: a USD account cannot receive a USDC posting.
+  foreignKey({ name: "journal_postings_account_asset_fk", columns: [t.accountId, t.assetId], foreignColumns: [ledgerAccounts.id, ledgerAccounts.assetId] }),
+  check("journal_postings_non_zero", sql`${t.atomic} <> 0`),
+]);
+
 export type Organization = typeof organizations.$inferSelect;
 export type User = typeof users.$inferSelect;
 export type Membership = typeof memberships.$inferSelect;
@@ -860,6 +994,11 @@ export type RailAccount = typeof railAccounts.$inferSelect;
 export type PositionEntry = typeof positionEntries.$inferSelect;
 export type PositionAttribution = typeof positionAttributions.$inferSelect;
 export type ReconciliationRun = typeof reconciliationRuns.$inferSelect;
+export type AssetRow = typeof assets.$inferSelect;
+export type LedgerAccount = typeof ledgerAccounts.$inferSelect;
+export type AssetBalance = typeof assetBalances.$inferSelect;
+export type JournalEntry = typeof journalEntries.$inferSelect;
+export type JournalPosting = typeof journalPostings.$inferSelect;
 export type ConcordiumIdentity = typeof concordiumIdentities.$inferSelect;
 export type ConcordiumWalletBinding = typeof concordiumWalletBindings.$inferSelect;
 export type ConcordiumPayment = typeof concordiumPayments.$inferSelect;

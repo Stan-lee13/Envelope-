@@ -133,6 +133,27 @@ try {
     const idx = (await s`select indexname from pg_indexes where tablename = 'position_entries'`).map((r) => r.indexname);
     idx.includes("position_entries_once") ? ok("position_entries is unique per (rail, currency, bucket, kind, ref)") : fail("the position_entries idempotency index is missing");
 
+    // ---- Multi-asset foundation (0019): additive tables, seeded asset registry, immutable journal triggers.
+    const assetTables = ["assets", "ledger_accounts", "asset_balances", "journal_entries", "journal_postings"];
+    const nowTables = new Set((await s`select table_name from information_schema.tables where table_schema = 'public'`).map((r) => r.table_name));
+    const missingAssetTables = assetTables.filter((t) => !nowTables.has(t));
+    missingAssetTables.length === 0 ? ok(`multi-asset tables exist: ${assetTables.join(", ")}`) : fail(`multi-asset tables are missing: ${missingAssetTables.join(", ")}`);
+    const seedCount = Number((await s`select count(*)::int as n from assets`)[0].n);
+    seedCount === 12 ? ok("the canonical asset registry was seeded with 12 assets") : fail(`expected 12 seeded assets, found ${seedCount}`);
+    const ngn = (await s`select decimals, category from assets where canonical = 'iso4217:NGN'`)[0];
+    ngn?.decimals === 2 && ngn?.category === "fiat" ? ok("fiat:NGN is registered with 2 decimals") : fail(`fiat:NGN seed is wrong: ${JSON.stringify(ngn)}`);
+    const usdcSol = (await s`select decimals, chain_id, mint from assets where id = 'stablecoin:USDC:solana'`)[0];
+    usdcSol?.decimals === 6 && usdcSol?.chain_id?.startsWith("solana:") && usdcSol?.mint
+      ? ok("USDC on Solana is a distinct asset with its chain and mint")
+      : fail(`USDC on Solana seed is wrong: ${JSON.stringify(usdcSol)}`);
+    const trig = (await s`select tgname from pg_trigger where not tgisinternal and tgrelid in ('journal_entries'::regclass, 'journal_postings'::regclass)`).map((r) => r.tgname);
+    trig.includes("journal_entries_immutable") && trig.includes("journal_postings_immutable")
+      ? ok("journal entries and postings have immutability triggers")
+      : fail("the journal immutability triggers are missing");
+    // Historical rows were not converted into asset rows: the legacy ledger still has its original row only.
+    const legacyCount = Number((await s`select count(*)::int as n from ledger`)[0].n);
+    legacyCount === 1 ? ok("no historical ledger row was added or removed by 0019") : fail(`legacy ledger row count changed: ${legacyCount}`);
+
     // ---- Milestone 4.2: the organization columns exist, and no historical row was attributed by guessing.
     const orgTables = ["roots", "blocks", "spends", "accounts", "ledger", "cards", "transfers", "audit_log"];
     const withOrg = new Set((await s`select table_name from information_schema.columns where table_schema = 'public' and column_name = 'org_id'`).map((r) => r.table_name));
