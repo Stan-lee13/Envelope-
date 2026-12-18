@@ -1,0 +1,25 @@
+{
+  "name": "envelope-ad",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cinematic launch film for Envelope, rendered with Remotion.",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "compositions": "remotion compositions src/index.ts",
+    "still": "remotion still src/index.ts EnvelopeLaunch out/still.png",
+    "render": "remotion render src/index.ts EnvelopeLaunch out/envelope-launch.mp4"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.549",
+    "@remotion/fonts": "^4.0.549",
+    "@remotion/google-fonts": "4.0.549",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "remotion": "4.0.549"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "typescript": "^5.9.3"
+  }
+}

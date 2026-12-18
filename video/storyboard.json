@@ -1,0 +1,124 @@
+{
+  "meta": {
+    "title": "Envelope — cinematic launch film",
+    "durationSec": 34,
+    "fps": 30,
+    "width": 1920,
+    "height": 1080,
+    "narrativeStructure": "problem-solution",
+    "publishingContext": "Landing page hero, X/LinkedIn feed, hackathon demo. Muted playback safe: every claim is on screen as type.",
+    "fonts": {
+      "display": { "family": "Fraunces", "weights": ["420 italic", "560"], "source": "app/layout.tsx" },
+      "body": { "family": "Instrument Sans", "weights": ["500"] },
+      "data": { "family": "IBM Plex Mono", "weights": ["400", "500"] }
+    },
+    "colors": {
+      "background": "#E9E2D3 — desk, the surface under the paper",
+      "surface": "#FCFAF4 — sheet, the paper a scene is composed on",
+      "primary": "#17140F — ink, all headline type",
+      "muted": "#8C8475 — ink-3, labels and footnotes",
+      "accent": "#1F3FA8 — fountain-pen blue, drawn lines and underlines",
+      "highlight": "#B5301B — rubber-stamp red, used twice and only twice"
+    },
+    "sources": [
+      "app/globals.css — palette and type roles",
+      "README.md — the seven tour steps and the $200/two-payees/until-tonight example"
+    ]
+  },
+  "voice": {
+    "enabled": false,
+    "note": "No soundtrack. The film is built to be watched muted; adding a track needs a listening pass that this environment cannot do."
+  },
+  "scenes": [
+    {
+      "id": "hook",
+      "act": "hook",
+      "startSec": 0,
+      "durationSec": 4.5,
+      "purpose": "Name the bad choice: a credential that can spend everything.",
+      "emotionalBeat": "Unease.",
+      "voiceover": null,
+      "layout": "Agent card lower left on a cream sheet; two lines of display type at x=830.",
+      "elements": "Ink card 470x296, radius 16, gold chip, mono '•••• 4242', 'LIMIT · NONE'. Display 92px lines. Red rubber stamp 'everything'.",
+      "animation": "Card rises 180px with rotate -11→-6, opacity 0→1 over 16 frames. Line 1 springs in (opacity, translateY 34→0, blur 12→0). Line 2 at 18 frames later. Blue ink underline draws 72→96. Stamp presses at 92: scale 2.1→1 with a shockwave ring. Camera 1.0→1.045.",
+      "camera": "Slow push in across the whole scene.",
+      "lighting": "Warm key light top-left that drifts.",
+      "transitionOut": "Hard cut on the held stamp."
+    },
+    {
+      "id": "reveal",
+      "act": "reveal",
+      "startSec": 4.5,
+      "durationSec": 4.5,
+      "purpose": "Introduce the envelope as the answer.",
+      "emotionalBeat": "Relief, craft, precision.",
+      "voiceover": null,
+      "layout": "Type at x=130 (narrow column); sheet at x=700 with the kraft envelope on it.",
+      "elements": "Kraft envelope 620 wide, wax seal with embossed E, caption '$200 · TWO PAYEES · UNTIL TONIGHT'.",
+      "animation": "Sheet slides in 90px. Envelope rises 150px with rotateX 22→0 and scale 0.9→1. Seal presses at frame 74 with spring damping 13. Caption rises at 96.",
+      "camera": "Very slow pull back 1.02→1.0.",
+      "lighting": "Key light from the right now, so the room has changed.",
+      "transitionOut": "Hard cut."
+    },
+    {
+      "id": "split",
+      "act": "showcase",
+      "startSec": 9,
+      "durationSec": 5,
+      "purpose": "Show that authority splits and never grows.",
+      "emotionalBeat": "Control, arithmetic that holds.",
+      "voiceover": null,
+      "layout": "Parent envelope left at $200; three children cascade to the right on a ruled sheet; equation and caption bottom centre.",
+      "elements": "Envelope 300 and three 210s with caps $120/$50/$30. Blue ink threads. Mono equation '200 = 120 + 50 + 30'.",
+      "animation": "Children spring in at 30/42/54 with rotate -2→0.5→3 and translateY 60→0. Threads draw left to right 58→96. Equation and caption rise at 96 and 112.",
+      "camera": "Pan left 28px across the scene.",
+      "lighting": "Flat, bright: this is the calm beat after the stamp.",
+      "transitionOut": "Hard cut."
+    },
+    {
+      "id": "refuse",
+      "act": "showcase",
+      "startSec": 14,
+      "durationSec": 5,
+      "purpose": "Show that a compromised agent is refused, with a reason.",
+      "emotionalBeat": "Tension, then firmness.",
+      "voiceover": null,
+      "layout": "Quote left; request slip right; stamp across the slip; reason line under it.",
+      "elements": "Slip 900x480 with three mono rows (PAYEE, AMOUNT, ANCESTOR CAP in red). Red stamp 'refused'. Reason line in mono.",
+      "animation": "Slip slides in 220px from the right at 6. Rows appear 26/38/50. Stamp presses at 74 with a 4px camera shake and one white flash. Reason rises at 96, caption at 118.",
+      "camera": "Shake on impact only, otherwise still.",
+      "lighting": "Key light from the right, the slip lit from the front.",
+      "transitionOut": "Hard cut."
+    },
+    {
+      "id": "proof",
+      "act": "climax",
+      "startSec": 19,
+      "durationSec": 6,
+      "purpose": "The receipt: one payment traced back to the owner's signature.",
+      "emotionalBeat": "Trust, earned.",
+      "voiceover": null,
+      "layout": "Headline left, receipt right at x=1020, blue ink thread between them.",
+      "elements": "Receipt 620x800 with five rows and green ticks. Ink thread from y=200 to y=820.",
+      "animation": "Receipt rises and sharpens at 6. Rows appear every 18 frames from 36. Thread draws 40→134. Caption at 108.",
+      "camera": "None. The document is still; the ink moves.",
+      "lighting": "Soft top light, the paper is nearly white.",
+      "transitionOut": "Hard cut."
+    },
+    {
+      "id": "close",
+      "act": "close",
+      "startSec": 25,
+      "durationSec": 9,
+      "purpose": "The envelope closes, then the name and the ask.",
+      "emotionalBeat": "Resolution.",
+      "voiceover": null,
+      "layout": "Envelope centred, then the wordmark centred, tagline and URL below.",
+      "elements": "'Envelope' at 184px Fraunces, tagline 40px Instrument Sans, mono URL, mono sandbox footnote.",
+      "animation": "Flap closes 0→34. Envelope fades and scales to 0.82 by 100. Wordmark springs at 96, tracking 0.06em→-0.032em over 54 frames. Tagline 146, URL 168, underline 176.",
+      "camera": "Still.",
+      "lighting": "Wide soft light, paper bright.",
+      "transitionOut": "End on a held frame."
+    }
+  ]
+}
