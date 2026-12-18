@@ -55,6 +55,8 @@ function registeredAsset(id: unknown, what: string) {
 
 /** Exact destination amount for a quote, with no floating point anywhere. */
 export function expectedToAtomic(fromAtomic: bigint, feeAtomic: bigint, rateNumerator: bigint, rateDenominator: bigint): bigint {
+  if (rateNumerator <= 0n || rateDenominator <= 0n) throw new ConversionError("INVALID_QUOTE", "The conversion rate must be a positive ratio.");
+  if (fromAtomic <= 0n || feeAtomic < 0n || feeAtomic >= fromAtomic) throw new ConversionError("INVALID_QUOTE", "The quote source amount and fee are not valid.");
   return ((fromAtomic - feeAtomic) * rateNumerator) / rateDenominator;
 }
 

@@ -75,6 +75,29 @@ Key guarantees verified by tests:
   and receipts/records label it as sandbox adapter boundary, not live verified. No live conversion, custody,
   deposit or withdrawal exists.
 
+## 3b. Recheck after the first push to main (18 December 2026)
+
+The recheck of Phase 1–3 found and fixed four conversion issues:
+
+1. `executeConversion` moved a conversion to `SUBMITTED` before resolving the provider and checking its
+   `execute` capability. An unconfigured provider or missing capability could leave the conversion stuck in
+   `SUBMITTED` with funds reserved. Both are now checked inside the locked transaction before the state
+   change; a failure leaves the conversion `RESERVED`.
+2. A provider exception that carried a `ConversionError` was treated as a refusal and released reserved funds,
+   even if the exception happened after dispatch. Only clear preflight errors release; every other exception
+   is treated as an unknown outcome (`IN_DOUBT`, reservation kept).
+3. A settled result without an actual fee or a provider reference was accepted (missing fee was guessed from
+   the quote). Both are now required; otherwise the conversion parks `REVIEW_REQUIRED` with
+   `INCOMPLETE_PROVIDER_RESULT` and nothing is credited.
+4. A changed provider reference was refused only at settlement; a pending/confirming result could overwrite the
+   bound reference. Any result carrying a different reference now parks `REVIEW_REQUIRED`
+   (`PROVIDER_REF_MISMATCH`). Also, `FLUTTERWAVE_ENV` must be exactly `sandbox` or `live`, the Flutterwave
+   adapter checks the declared pair before execution, and `expectedToAtomic` rejects non-positive rates or
+   invalid fee/source amounts.
+
+Verification of the recheck: `npm run lint` exit 0; 4 conversion files, 21/21 tests passed; asset and
+concurrency tests re-run (below).
+
 ## 4. Verification
 
 Environment: PostgreSQL 16.16 on `127.0.0.1:5433` (rootless unpack), `kept_test` database, `DB_POOL_MAX=8`,

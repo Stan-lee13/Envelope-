@@ -268,6 +268,87 @@ d("provider-neutral conversion domain (real PostgreSQL)", async () => {
     expect(await available(o, "agent-a", "stablecoin:USDC:solana")).toBe("0");
     expect(await reservedBal(o, "agent-a", "fiat:NGN")).toBe("150000");
     expect((await A.reconcileAssetJournal(o)).ok).toBe(true);
+
+    // A changed reference on a non-settled result (while still pending) is also refused, not overwritten.
+    await funded(o, "agent-refchange");
+    const second = await reserved(provider, o, "agent-refchange");
+    provider.setScenario("pending");
+    const pending2 = await C.executeConversion({ orgId: o, conversionId: second.conv.id }, { provider, now: clock });
+    expect(pending2.state).toBe("PENDING");
+    provider.setReadQueue(pending2.ref ?? pending2.id, [{ kind: "confirming", providerRef: "overwrite-attempt", providerStatus: "CONFIRMING" }]);
+    const changed = await C.readConversion({ orgId: o, conversionId: second.conv.id }, { provider, now: clock });
+    expect(changed.state).toBe("REVIEW_REQUIRED");
+    expect(changed.failureCode).toBe("PROVIDER_REF_MISMATCH");
+    expect(changed.providerRef).toBe(pending2.providerRef);
+    expect((await A.reconcileAssetJournal(o)).ok).toBe(true);
+  });
+
+  it("does not guess missing fee or provider reference on a settled result", async () => {
+    const o = await org();
+    const provider = mock();
+    await funded(o, "agent-nofee");
+    const { q, conv } = await reserved(provider, o, "agent-nofee");
+    provider.setScenario("pending");
+    const pending = await C.executeConversion({ orgId: o, conversionId: conv.id }, { provider, now: clock });
+    expect(pending.state).toBe("PENDING");
+    provider.setReadQueue(pending.ref ?? pending.id, [
+      { kind: "settled", providerRef: pending.providerRef!, receivedAtomic: q.quote.toAmountAtomic, feeAtomic: null, providerStatus: "SETTLED" },
+    ]);
+    const noFee = await C.readConversion({ orgId: o, conversionId: conv.id }, { provider, now: clock });
+    expect(noFee.state).toBe("REVIEW_REQUIRED");
+    expect(noFee.failureCode).toBe("INCOMPLETE_PROVIDER_RESULT");
+    expect(await available(o, "agent-nofee", "stablecoin:USDC:solana")).toBe("0");
+    expect(await reservedBal(o, "agent-nofee", "fiat:NGN")).toBe("150000");
+
+    await funded(o, "agent-noref");
+    const second = await reserved(provider, o, "agent-noref");
+    provider.setScenario("pending");
+    const pending2 = await C.executeConversion({ orgId: o, conversionId: second.conv.id }, { provider, now: clock });
+    provider.setReadQueue(pending2.ref ?? pending2.id, [
+      { kind: "settled", providerRef: "", receivedAtomic: second.q.quote.toAmountAtomic, feeAtomic: second.q.quote.feeAtomic, providerStatus: "SETTLED" },
+    ]);
+    const noRef = await C.readConversion({ orgId: o, conversionId: second.conv.id }, { provider, now: clock });
+    expect(noRef.state).toBe("REVIEW_REQUIRED");
+    expect(noRef.failureCode).toBe("INCOMPLETE_PROVIDER_RESULT");
+    expect(await available(o, "agent-noref", "stablecoin:USDC:solana")).toBe("0");
+    expect(await reservedBal(o, "agent-noref", "fiat:NGN")).toBe("150000");
+    expect((await A.reconcileAssetJournal(o)).ok).toBe(true);
+  });
+
+  it("leaves funds RESERVED when the provider lacks execute capability, and treats provider exceptions as unknown", async () => {
+    const o = await org();
+    const base = mock();
+    let executeCalls = 0;
+    let throwInExecute = false;
+    const custom: CT.ConversionProvider = {
+      id: "mock", label: "Test boundary provider", mode: "mock", live: false,
+      capabilities: { ...base.capabilities, execute: true },
+      getQuote: (r) => base.getQuote(r),
+      readBack: (r) => base.readBack(r),
+      execute: async (r) => {
+        executeCalls++;
+        if (throwInExecute) throw new C.ConversionError("PROVIDER_TIMEOUT", "The provider connection dropped after sending.");
+        return base.execute(r);
+      },
+    };
+    await funded(o, "agent-noexec");
+    const q = await C.requestQuote({ orgId: o, providerId: "mock", fromAssetId: "fiat:NGN", toAssetId: "stablecoin:USDC:solana", fromAmountAtomic: "150000" }, { provider: custom, now: clock });
+    const auth = await C.authorizeConversion({ orgId: o, quoteId: q.quote.id, ref: "auth-noexec", owner: { ownerKind: "agent", ownerId: "agent-noexec" } }, { now: clock });
+    await C.reserveConversion({ orgId: o, conversionId: auth.id }, { now: clock });
+    const noExec: CT.ConversionProvider = { ...custom, capabilities: { ...base.capabilities, execute: false } };
+    await expect(C.executeConversion({ orgId: o, conversionId: auth.id }, { provider: noExec, now: clock })).rejects.toMatchObject({ code: "UNSUPPORTED_CAPABILITY" });
+    expect(executeCalls).toBe(0);
+    expect((await C.conversionById(o, auth.id))?.state).toBe("RESERVED");
+    expect(await reservedBal(o, "agent-noexec", "fiat:NGN")).toBe("150000");
+
+    // A thrown error that is not a clear preflight refusal is an unknown outcome: IN_DOUBT, reservation kept.
+    throwInExecute = true;
+    const doubtful = await C.executeConversion({ orgId: o, conversionId: auth.id }, { provider: custom, now: clock });
+    expect(executeCalls).toBe(1);
+    expect(doubtful.state).toBe("IN_DOUBT");
+    expect(await available(o, "agent-noexec", "stablecoin:USDC:solana")).toBe("0");
+    expect(await reservedBal(o, "agent-noexec", "fiat:NGN")).toBe("150000");
+    expect((await A.reconcileAssetJournal(o)).ok).toBe(true);
   });
 
   it("parks incomplete, fee-above-authorized and slippage-outside results for review without crediting destination", async () => {

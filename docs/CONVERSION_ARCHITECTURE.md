@@ -20,12 +20,16 @@ operation through a deterministic mock provider. It does not integrate a live pr
   reference is unique per organization.
 - **Reservation:** `reserveConversion` moves the full source amount from the owner's `available` bucket to
   `reserved` through the asset journal, under a conversion advisory lock, before any provider call.
-- **Execution:** `executeConversion` transitions `RESERVED → SUBMITTED`, commits, calls the provider **outside**
-  any database transaction, then applies the result under a conversion lock. Repeating execution never calls
-  the provider twice; the caller uses `readConversion`.
+- **Execution:** `executeConversion` resolves the provider and checks its `execute` capability before moving
+  `RESERVED → SUBMITTED`; an unavailable provider or missing capability leaves the conversion `RESERVED`. It
+  commits `SUBMITTED`, calls the provider **outside** any database transaction, then applies the result under a
+  conversion lock. A thrown provider error is treated as an unknown outcome (`IN_DOUBT`) unless it is a clear
+  preflight refusal. Repeating execution never calls the provider twice; the caller uses `readConversion`.
 - **Settlement:** only an explicit settled result with a received amount at or above
-  `max(quote.minTo, authorized minTo)` credits the destination. Settlement posts one balanced journal entry
-  per asset (`conversion:<id>:settle`) and issues a signed `envelope-conversion-receipt/1` receipt.
+  `max(quote.minTo, authorized minTo)`, an actual fee and a provider reference credits the destination. A
+  missing field or a changed provider reference parks in `REVIEW_REQUIRED`. Settlement posts one balanced
+  journal entry per asset (`conversion:<id>:settle`) and issues a signed `envelope-conversion-receipt/1`
+  receipt.
 - **Read-back and recovery:** `readConversion` queries the provider for `SUBMITTED`, `PENDING`, `CONFIRMING`,
   `IN_DOUBT` and `SETTLED` conversions. Pending/confirming never credits destination. Timeout and lost
   response park in `IN_DOUBT` and keep the reservation. Rejected/failed releases the reservation. Reversal

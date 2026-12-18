@@ -432,14 +432,20 @@ async function settleInTx(tx: Tx, row: ConversionRow, a: {
       code: "INCOMPLETE_PROVIDER_RESULT", message: "The provider reported settlement without a received amount. Nothing was credited.", providerStatus, providerRef, now: a.now, eventKey: a.eventKey,
     });
   }
+  if (!providerRef || !providerRef.trim()) {
+    return parkInTx(tx, row, "REVIEW_REQUIRED", {
+      code: "INCOMPLETE_PROVIDER_RESULT", message: "The provider reported settlement without a provider reference. Nothing was credited.", providerStatus, providerRef: row.providerRef, now: a.now, eventKey: a.eventKey,
+    });
+  }
+  if (a.feeAtomic === null || a.feeAtomic === undefined) {
+    return parkInTx(tx, row, "REVIEW_REQUIRED", {
+      code: "INCOMPLETE_PROVIDER_RESULT", message: "The provider reported settlement without the actual fee. Nothing was credited.", providerStatus, providerRef, now: a.now, eventKey: a.eventKey,
+    });
+  }
   let received: bigint, actualFeeRaw: bigint;
   try {
     received = unsigned(a.receivedAtomic, "Received amount");
-    if (a.feeAtomic === null || a.feeAtomic === undefined) {
-      actualFeeRaw = BigInt(String(row.feeAtomic));
-    } else {
-      actualFeeRaw = unsigned(a.feeAtomic, "Actual fee");
-    }
+    actualFeeRaw = unsigned(a.feeAtomic, "Actual fee");
   } catch (e) {
     return parkInTx(tx, row, "REVIEW_REQUIRED", {
       code: "INVALID_PROVIDER_RESULT", message: e instanceof Error ? e.message : "The provider reported an invalid settled amount. Nothing was credited.", providerStatus, providerRef, now: a.now, eventKey: a.eventKey,
@@ -554,6 +560,17 @@ async function applyExecutionOrReadResult(a: {
     const row = await readConversionRow(tx, orgId, conversionId);
     if (row.provider !== provider.id) throw new ConversionError("PROVIDER_MISMATCH", `Conversion ${row.id} uses provider ${row.provider}, not ${provider.id}.`, 422);
 
+    // A provider reference may not change mid-conversion, for any result kind. A different reference is a red
+    // flag: park for review instead of overwriting the bound reference.
+    const incomingRef = "providerRef" in result && typeof result.providerRef === "string" && result.providerRef.trim() ? result.providerRef : null;
+    if (incomingRef && row.providerRef && incomingRef !== row.providerRef) {
+      if (LOCKED_CONVERSION_STATES.has(row.state)) return row;
+      return parkInTx(tx, row, "REVIEW_REQUIRED", {
+        code: "PROVIDER_REF_MISMATCH", message: `The provider reported reference ${incomingRef}, but this conversion is bound to ${row.providerRef}. Nothing was credited.`,
+        providerRef: row.providerRef, now, eventKey: eventBase,
+      });
+    }
+
     if (result.kind === "timeout") {
       if (LOCKED_CONVERSION_STATES.has(row.state)) return row;
       if (!ACTIVE_PROVIDER_STATES.has(row.state) && row.state !== "RESERVED") return row;
@@ -631,11 +648,15 @@ export async function executeConversion(input: { orgId: string; conversionId: st
   const outcome = await getDb().transaction(async (tx): Promise<
     | { kind: "existing"; row: ConversionRow }
     | { kind: "expired"; row: ConversionRow }
-    | { kind: "ready"; row: ConversionRow; quote: ConversionQuoteRow }
+    | { kind: "ready"; row: ConversionRow; quote: ConversionQuoteRow; provider: ConversionProvider }
   > => {
     await lockConversion(tx, input.orgId, input.conversionId);
     const row = await readConversionRow(tx, input.orgId, input.conversionId);
     if (row.state === "RESERVED") {
+      // Resolve the provider and check its capability BEFORE changing state: an unconfigured provider or a
+      // missing capability must leave the conversion RESERVED with its funds reserved, never stuck in SUBMITTED.
+      const provider = resolveProvider(row.provider, deps?.provider);
+      if (!provider.capabilities.execute) throw new ConversionError("UNSUPPORTED_CAPABILITY", `${provider.label} cannot execute conversions.`);
       if (now.getTime() >= row.expiresAt.getTime()) {
         const releaseEntryId = await releaseReservationInTx(tx, row, "release-expired", now);
         const [expired] = await tx.update(conversions).set({
@@ -648,7 +669,7 @@ export async function executeConversion(input: { orgId: string; conversionId: st
       await appendEvent(tx, { orgId: input.orgId, conversionId: row.id, eventKey: "submitted", kind: "state", payload: { state: "SUBMITTED" }, note: "Conversion submitted to provider." });
       const quote = await tx.query.conversionQuotes.findFirst({ where: eq(conversionQuotes.id, row.quoteId) });
       if (!quote) throw new ConversionError("QUOTE_NOT_FOUND", "The stored quote is missing.", 404);
-      return { kind: "ready", row: submitted ?? row, quote };
+      return { kind: "ready", row: submitted ?? row, quote, provider };
     }
     if (ACTIVE_PROVIDER_STATES.has(row.state) || LOCKED_CONVERSION_STATES.has(row.state)) {
       // Duplicate execution: never call the provider a second time. readConversion() confirms the outcome.
@@ -659,15 +680,16 @@ export async function executeConversion(input: { orgId: string; conversionId: st
   if (outcome.kind === "expired") throw new ConversionError("QUOTE_EXPIRED", "The quote expired before execution; reserved funds were returned.", 409);
   if (outcome.kind === "existing") return outcome.row;
 
-  const { row, quote } = outcome;
-  const provider = resolveProvider(row.provider, deps?.provider);
-  if (!provider.capabilities.execute) throw new ConversionError("UNSUPPORTED_CAPABILITY", `${provider.label} cannot execute conversions.`);
+  const { row, quote, provider } = outcome;
   const req: ProviderQuote = providerQuoteFromRow(quote);
+  // Only errors that clearly happened before the provider could accept the request release the reservation.
+  // Any other exception is treated as an unknown outcome: park IN_DOUBT and keep the reservation.
+  const preflightCodes = new Set(["UNSUPPORTED_CAPABILITY", "PROVIDER_NOT_CONFIGURED", "INVALID_PROVIDER", "UNKNOWN_PROVIDER", "PROVIDER_MISMATCH"]);
   let result: ProviderExecutionResult;
   try {
     result = await provider.execute({ reference: row.ref ?? row.id, conversionId: row.id, quote: req });
   } catch (e) {
-    if (e instanceof ConversionError) result = { kind: "rejected", code: e.code, message: e.message };
+    if (e instanceof ConversionError && preflightCodes.has(e.code)) result = { kind: "rejected", code: e.code, message: e.message };
     else result = { kind: "timeout" };
   }
   return applyExecutionOrReadResult({ orgId: input.orgId, conversionId: row.id, provider, source: "execute", result, now: nowOf(deps) });

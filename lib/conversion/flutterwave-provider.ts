@@ -45,7 +45,11 @@ export function flutterwaveConfigFromEnv(env: EnvMap = process.env): Flutterwave
   if (!clientId || !clientSecret || !baseUrl) {
     throw new ConversionError("PROVIDER_NOT_CONFIGURED", "Flutterwave is not configured. Set FLUTTERWAVE_CLIENT_ID, FLUTTERWAVE_CLIENT_SECRET and FLUTTERWAVE_BASE_URL from an approved sandbox account.", 503);
   }
-  const requestedLive = (env.FLUTTERWAVE_ENV ?? "sandbox").trim().toLowerCase() === "live";
+  const requestedEnv = (env.FLUTTERWAVE_ENV ?? "sandbox").trim().toLowerCase();
+  if (requestedEnv !== "sandbox" && requestedEnv !== "live") {
+    throw new ConversionError("INVALID_PROVIDER_CONFIG", "FLUTTERWAVE_ENV must be 'sandbox' or 'live'.", 503);
+  }
+  const requestedLive = requestedEnv === "live";
   const liveApproved = env.ENVELOPE_ALLOW_LIVE_CONVERSIONS === "1";
   if (requestedLive && !liveApproved) {
     throw new ConversionError("LIVE_NOT_ENABLED", "Live Flutterwave conversions are disabled. Legal/partner approval and ENVELOPE_ALLOW_LIVE_CONVERSIONS=1 are required.", 503);
@@ -178,6 +182,7 @@ export class FlutterwaveConversionProvider implements ConversionProvider {
   }
 
   async execute(req: ProviderExecuteRequest): Promise<ProviderExecutionResult> {
+    this.assertPair(req.quote.fromAssetId, req.quote.toAssetId);
     let raw: FlutterwaveRawExecution;
     try {
       raw = await this.transport.execute({ config: this.config, reference: req.reference, conversionId: req.conversionId, quote: req.quote });

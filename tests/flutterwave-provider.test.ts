@@ -57,6 +57,7 @@ describe("Flutterwave configuration and safety gates", () => {
     expect(() => flutterwaveConfigFromEnv({ FLUTTERWAVE_CLIENT_ID: "a", FLUTTERWAVE_CLIENT_SECRET: "b" })).toThrow(/FLUTTERWAVE_BASE_URL/);
     const sandbox = flutterwaveConfigFromEnv({ FLUTTERWAVE_CLIENT_ID: "a", FLUTTERWAVE_CLIENT_SECRET: "b", FLUTTERWAVE_BASE_URL: "https://sandbox.invalid", FLUTTERWAVE_ENV: "sandbox" });
     expect(sandbox).toMatchObject({ env: "sandbox", liveApproved: false });
+    expect(() => flutterwaveConfigFromEnv({ FLUTTERWAVE_CLIENT_ID: "a", FLUTTERWAVE_CLIENT_SECRET: "b", FLUTTERWAVE_BASE_URL: "https://sandbox.invalid", FLUTTERWAVE_ENV: "production" })).toThrow(/FLUTTERWAVE_ENV must be/);
     expect(flutterwaveConfigured({ FLUTTERWAVE_CLIENT_ID: "a", FLUTTERWAVE_CLIENT_SECRET: "b", FLUTTERWAVE_BASE_URL: "https://sandbox.invalid" })).toBe(true);
     expect(() => flutterwaveConfigFromEnv({ FLUTTERWAVE_CLIENT_ID: "a", FLUTTERWAVE_CLIENT_SECRET: "b", FLUTTERWAVE_BASE_URL: "https://api.invalid", FLUTTERWAVE_ENV: "live" })).toThrow(/Live Flutterwave conversions are disabled/);
     const approved = flutterwaveConfigFromEnv({ FLUTTERWAVE_CLIENT_ID: "a", FLUTTERWAVE_CLIENT_SECRET: "b", FLUTTERWAVE_BASE_URL: "https://api.invalid", FLUTTERWAVE_ENV: "live", ENVELOPE_ALLOW_LIVE_CONVERSIONS: "1" });
@@ -115,6 +116,10 @@ describe("Flutterwave adapter mapping (fixtures, no live calls)", () => {
     await expect(timeoutProvider.execute({ reference: "ref-1", conversionId: "conv-1", quote: quoteFixture() })).resolves.toEqual({ kind: "timeout" });
     const lostProvider = new FlutterwaveConversionProvider(SANDBOX, fakeTransport({ async execute() { throw new FlutterwaveTransportError("LOST_RESPONSE", "connection reset"); } }).transport);
     await expect(lostProvider.execute({ reference: "ref-1", conversionId: "conv-1", quote: quoteFixture() })).resolves.toEqual({ kind: "lost_response" });
+    const pairCheck = fakeTransport();
+    const pairProvider = new FlutterwaveConversionProvider(SANDBOX, pairCheck.transport);
+    await expect(pairProvider.execute({ reference: "ref-1", conversionId: "conv-1", quote: { ...quoteFixture(), toAssetId: "stablecoin:USDC:ethereum" } })).rejects.toMatchObject({ code: "UNSUPPORTED_PAIR" });
+    expect(pairCheck.calls.execute).toBe(0);
     const noId = new FlutterwaveConversionProvider(SANDBOX, fakeTransport({ async execute() { return { id: "", status: "SETTLED", received_atomic: "995000" }; } }).transport);
     await expect(noId.execute({ reference: "ref-1", conversionId: "conv-1", quote: quoteFixture() })).resolves.toEqual({ kind: "lost_response" });
   });

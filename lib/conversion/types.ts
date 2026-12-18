@@ -73,9 +73,9 @@ export type ProviderExecutionResult =
       kind: "accepted";
       providerRef: string;
       status: "submitted" | "pending" | "confirming" | "settled";
-      /** Settled amount of the destination asset; may be absent until read-back confirms it. */
+      /** Settled amount of the destination asset. A settled result without it parks for review. */
       receivedAtomic?: string | null;
-      /** Actual fee in the source asset; may be absent until read-back confirms it. */
+      /** Actual fee in the source asset. A settled result without it parks for review (never guessed). */
       feeAtomic?: string | null;
       providerStatus?: string;
       raw?: Record<string, unknown>;
