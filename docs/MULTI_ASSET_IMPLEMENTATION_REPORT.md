@@ -7,6 +7,10 @@ Date: 18 December 2026. Branch: `freebuff/multi-asset-foundation`.
 immutable double-entry journal, reconciliation and tests are implemented and verified on PostgreSQL 16;
 no provider conversion or live financial integration is claimed or added.
 
+**Later work:** the Phase 1 audit fixes (migration `0020`, tenant-composite foreign keys, deferred per-entry
+balance trigger, reversal race fix, scoped posting reads), Phase 2 conversion domain and Phase 3 provider
+evaluation/adapter boundary are recorded in `docs/PHASE_1_3_IMPLEMENTATION_REPORT.md`.
+
 ---
 
 ## A. Repository assessment
@@ -269,9 +273,10 @@ above replaced them.
 | Planned capability | Phase 2 conversion domain & mock provider; Phase 3 provider integration; Phase 4 multi-asset treasury; Phase 5 agentic commerce; Phase 6 production key management/compliance |
 | Blocked capability | Live conversion/custody requires provider access and legal/licensing review; RLUSD identity not verified; PostgreSQL 18 and sandbox credentials unavailable here |
 
-Not enforced yet (detailed in `docs/ACCOUNTING_INVARIANTS.md`): per-entry balance is service-enforced, not a
-database trigger; no valuation/rate model; asset journal not linked to provider positions; RLS grants are an
-operator step; TRUNCATE is not blocked by immutability triggers.
+Not enforced yet (detailed in `docs/ACCOUNTING_INVARIANTS.md`): no mark-to-market valuation model in the
+journal; asset journal not linked to provider positions; RLS grants are an operator step; TRUNCATE is not
+blocked by immutability triggers. Per-entry balance is now also enforced by a deferred database trigger in
+migration `0020`.
 
 ---
 

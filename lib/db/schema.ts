@@ -7,6 +7,7 @@
 import { sql } from "drizzle-orm";
 import { bigint, bigserial, boolean, check, foreignKey, index, integer, jsonb, numeric, pgTable, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
 import type { Block, Caps, SignedAccount, SignedCard, SignedCharge, SignedPromise, SignedSpend, SignedTransfer, Violation } from "../envelope/core";
+import type { ConversionReceipt } from "../conversion/types";
 
 const ts = (name: string) => timestamp(name, { withTimezone: true, mode: "date" });
 
@@ -907,9 +908,10 @@ export const ledgerAccounts = pgTable("ledger_accounts", {
 }, (t) => [
   uniqueIndex("ledger_accounts_org_code").on(t.orgId, t.code),
   uniqueIndex("ledger_accounts_id_asset").on(t.id, t.assetId),
+  uniqueIndex("ledger_accounts_id_org").on(t.id, t.orgId),
   index("ledger_accounts_org_asset").on(t.orgId, t.assetId),
   index("ledger_accounts_owner").on(t.orgId, t.ownerKind, t.ownerId, t.assetId),
-  check("ledger_accounts_owner_complete", sql`(${t.ownerKind} is null and ${t.ownerId} is null and ${t.bucket} is null) or (${t.ownerKind} is not null and ${t.ownerId} is not null and ${t.bucket} is not null and ${t.type} = 'liability')`),
+  check("ledger_accounts_owner_complete", sql`(${t.type} = 'liability' and ${t.ownerKind} is not null and ${t.ownerId} is not null and ${t.bucket} is not null) or (${t.type} <> 'liability' and ${t.ownerKind} is null and ${t.ownerId} is null and ${t.bucket} is null)`),
 ]);
 
 /**
@@ -950,6 +952,7 @@ export const journalEntries = pgTable("journal_entries", {
   createdAt: ts("created_at").notNull().defaultNow(),
 }, (t) => [
   uniqueIndex("journal_entries_ref_once").on(t.orgId, t.kind, t.ref),
+  uniqueIndex("journal_entries_id_org").on(t.id, t.orgId),
   index("journal_entries_org").on(t.orgId, t.createdAt),
 ]);
 
@@ -969,7 +972,115 @@ export const journalPostings = pgTable("journal_postings", {
   index("journal_postings_account").on(t.accountId),
   // The account and the posting must name the same asset: a USD account cannot receive a USDC posting.
   foreignKey({ name: "journal_postings_account_asset_fk", columns: [t.accountId, t.assetId], foreignColumns: [ledgerAccounts.id, ledgerAccounts.assetId] }),
+  // Entry, account and posting must all belong to the same organization (Phase 1 audit fix, migration 0020).
+  foreignKey({ name: "journal_postings_entry_org_fk", columns: [t.entryId, t.orgId], foreignColumns: [journalEntries.id, journalEntries.orgId] }),
+  foreignKey({ name: "journal_postings_account_org_fk", columns: [t.accountId, t.orgId], foreignColumns: [ledgerAccounts.id, ledgerAccounts.orgId] }),
   check("journal_postings_non_zero", sql`${t.atomic} <> 0`),
+]);
+
+// ---------------------------------------------------------------------------
+// Conversion domain (Phase 2).
+//
+// Provider-neutral conversion quotes, conversions (state machine) and an append-only conversion event
+// log. These tables are additive and follow the same tenant/RLS shape as the asset journal.
+// ---------------------------------------------------------------------------
+
+export const CONVERSION_PROVIDER_MODES_DB = ["mock", "simulated", "sandbox", "live"] as const;
+export const CONVERSION_STATES_DB = [
+  "QUOTED", "AUTHORIZED", "RESERVED", "SUBMITTED", "PENDING", "CONFIRMING",
+  "SETTLED", "EXPIRED", "REJECTED", "FAILED", "IN_DOUBT", "REVERSED", "REVIEW_REQUIRED",
+] as const;
+
+/** A provider quote as stored. Immutable after creation; its fingerprint binds every financial field. */
+export const conversionQuotes = pgTable("conversion_quotes", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id),
+  provider: text("provider").notNull(),
+  providerMode: text("provider_mode", { enum: CONVERSION_PROVIDER_MODES_DB }).notNull(),
+  providerQuoteId: text("provider_quote_id").notNull(),
+  fromAssetId: text("from_asset_id").notNull().references(() => assets.id),
+  toAssetId: text("to_asset_id").notNull().references(() => assets.id),
+  fromAmountAtomic: numeric("from_amount_atomic", { precision: 78, scale: 0 }).notNull(),
+  feeAssetId: text("fee_asset_id").notNull().references(() => assets.id),
+  feeAtomic: numeric("fee_atomic", { precision: 78, scale: 0 }).notNull(),
+  toAmountAtomic: numeric("to_amount_atomic", { precision: 78, scale: 0 }).notNull(),
+  rateNumerator: numeric("rate_numerator", { precision: 78, scale: 0 }).notNull(),
+  rateDenominator: numeric("rate_denominator", { precision: 78, scale: 0 }).notNull(),
+  minToAtomic: numeric("min_to_atomic", { precision: 78, scale: 0 }).notNull(),
+  slippageBps: integer("slippage_bps").notNull(),
+  expiresAt: ts("expires_at").notNull(),
+  fingerprint: text("fingerprint").notNull(),
+  raw: jsonb("raw").$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("conversion_quotes_provider_quote").on(t.orgId, t.provider, t.providerQuoteId),
+  index("conversion_quotes_org").on(t.orgId, t.createdAt),
+]);
+
+/** One conversion: state machine, authorization bounds, quote snapshot, provider facts and signed receipt. */
+export const conversions = pgTable("conversions", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id),
+  quoteId: text("quote_id").notNull().unique().references(() => conversionQuotes.id),
+  provider: text("provider").notNull(),
+  providerMode: text("provider_mode", { enum: CONVERSION_PROVIDER_MODES_DB }).notNull(),
+  providerQuoteId: text("provider_quote_id").notNull(),
+  state: text("state", { enum: CONVERSION_STATES_DB }).notNull(),
+  ownerKind: text("owner_kind", { enum: BALANCE_OWNER_KINDS }),
+  ownerId: text("owner_id"),
+  ref: text("ref"),
+  authorizedBy: text("authorized_by"),
+  authorizedAt: ts("authorized_at"),
+  authMaxFromAtomic: numeric("auth_max_from_atomic", { precision: 78, scale: 0 }),
+  authMaxFeeAtomic: numeric("auth_max_fee_atomic", { precision: 78, scale: 0 }),
+  authMinToAtomic: numeric("auth_min_to_atomic", { precision: 78, scale: 0 }),
+  authMaxSlippageBps: integer("auth_max_slippage_bps"),
+  fromAssetId: text("from_asset_id").notNull().references(() => assets.id),
+  toAssetId: text("to_asset_id").notNull().references(() => assets.id),
+  fromAmountAtomic: numeric("from_amount_atomic", { precision: 78, scale: 0 }).notNull(),
+  feeAssetId: text("fee_asset_id").notNull().references(() => assets.id),
+  feeAtomic: numeric("fee_atomic", { precision: 78, scale: 0 }).notNull(),
+  toAmountAtomic: numeric("to_amount_atomic", { precision: 78, scale: 0 }).notNull(),
+  minToAtomic: numeric("min_to_atomic", { precision: 78, scale: 0 }).notNull(),
+  rateNumerator: numeric("rate_numerator", { precision: 78, scale: 0 }).notNull(),
+  rateDenominator: numeric("rate_denominator", { precision: 78, scale: 0 }).notNull(),
+  slippageBps: integer("slippage_bps").notNull(),
+  quoteFingerprint: text("quote_fingerprint").notNull(),
+  expiresAt: ts("expires_at").notNull(),
+  providerRef: text("provider_ref"),
+  providerStatus: text("provider_status"),
+  receivedAtomic: numeric("received_atomic", { precision: 78, scale: 0 }),
+  actualFeeAtomic: numeric("actual_fee_atomic", { precision: 78, scale: 0 }),
+  reserveEntryId: bigint("reserve_entry_id", { mode: "number" }),
+  releaseEntryId: bigint("release_entry_id", { mode: "number" }),
+  settlementEntryId: bigint("settlement_entry_id", { mode: "number" }),
+  reversalEntryId: bigint("reversal_entry_id", { mode: "number" }),
+  failureCode: text("failure_code"),
+  failureMessage: text("failure_message"),
+  receipt: jsonb("receipt").$type<ConversionReceipt>(),
+  submittedAt: ts("submitted_at"),
+  settledAt: ts("settled_at"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("conversions_org_ref").on(t.orgId, t.ref),
+  index("conversions_org_state").on(t.orgId, t.state),
+  index("conversions_provider_ref").on(t.orgId, t.provider, t.providerRef),
+]);
+
+/** Append-only audit trail of conversion transitions and provider observations. */
+export const conversionEvents = pgTable("conversion_events", {
+  id: bigserial("id", { mode: "number" }).primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id),
+  conversionId: text("conversion_id").notNull().references(() => conversions.id),
+  eventKey: text("event_key").notNull(),
+  kind: text("kind").notNull(),
+  payload: jsonb("payload").$type<Record<string, unknown>>().notNull().default({}),
+  note: text("note").notNull().default(""),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("conversion_events_once").on(t.orgId, t.conversionId, t.eventKey),
+  index("conversion_events_conversion").on(t.conversionId, t.id),
 ]);
 
 export type Organization = typeof organizations.$inferSelect;
@@ -999,6 +1110,9 @@ export type LedgerAccount = typeof ledgerAccounts.$inferSelect;
 export type AssetBalance = typeof assetBalances.$inferSelect;
 export type JournalEntry = typeof journalEntries.$inferSelect;
 export type JournalPosting = typeof journalPostings.$inferSelect;
+export type ConversionQuoteRow = typeof conversionQuotes.$inferSelect;
+export type ConversionRow = typeof conversions.$inferSelect;
+export type ConversionEventRow = typeof conversionEvents.$inferSelect;
 export type ConcordiumIdentity = typeof concordiumIdentities.$inferSelect;
 export type ConcordiumWalletBinding = typeof concordiumWalletBindings.$inferSelect;
 export type ConcordiumPayment = typeof concordiumPayments.$inferSelect;

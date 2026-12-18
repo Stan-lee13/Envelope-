@@ -150,9 +150,27 @@ try {
     trig.includes("journal_entries_immutable") && trig.includes("journal_postings_immutable")
       ? ok("journal entries and postings have immutability triggers")
       : fail("the journal immutability triggers are missing");
+    // ---- Phase 1 audit fixes (0020): tenant-consistent postings and DB-enforced per-entry balance.
+    const postConstraints = (await s`select conname from pg_constraint where conrelid = 'journal_postings'::regclass`).map((r) => r.conname);
+    postConstraints.includes("journal_postings_entry_org_fk") && postConstraints.includes("journal_postings_account_org_fk")
+      ? ok("journal postings carry composite tenant foreign keys (0020)")
+      : fail("0020 tenant foreign keys are missing from journal_postings");
+    const balanceTrigger = (await s`select tgname from pg_trigger where not tgisinternal and tgname = 'journal_postings_balanced'`).length;
+    balanceTrigger === 1 ? ok("journal postings have the deferred per-entry balance trigger (0020)") : fail("the per-entry balance trigger is missing");
+
+    // ---- Phase 2 conversion domain (0021): additive tables, append-only records, RLS enabled.
+    const convTables = ["conversion_quotes", "conversions", "conversion_events"];
+    const convMissing = convTables.filter((t) => !nowTables.has(t));
+    convMissing.length === 0 ? ok(`conversion tables exist: ${convTables.join(", ")}`) : fail(`conversion tables are missing: ${convMissing.join(", ")}`);
+    const convTriggers = (await s`select tgname from pg_trigger where not tgisinternal and tgrelid in ('conversion_quotes'::regclass, 'conversion_events'::regclass)`).map((r) => r.tgname);
+    convTriggers.includes("conversion_quotes_immutable") && convTriggers.includes("conversion_events_immutable")
+      ? ok("conversion quotes and events are append-only at the database level")
+      : fail("conversion immutability triggers are missing");
+    const convRls = (await s`select relname from pg_class where relkind = 'r' and relrowsecurity and relname in ('conversion_quotes','conversions','conversion_events')`).map((r) => r.relname);
+    convRls.length === 3 ? ok("conversion tables have row level security enabled") : fail(`conversion RLS missing on: ${convTables.filter((t) => !convRls.includes(t)).join(", ")}`);
     // Historical rows were not converted into asset rows: the legacy ledger still has its original row only.
     const legacyCount = Number((await s`select count(*)::int as n from ledger`)[0].n);
-    legacyCount === 1 ? ok("no historical ledger row was added or removed by 0019") : fail(`legacy ledger row count changed: ${legacyCount}`);
+    legacyCount === 1 ? ok("no historical ledger row was added or removed by 0019–0021") : fail(`legacy ledger row count changed: ${legacyCount}`);
 
     // ---- Milestone 4.2: the organization columns exist, and no historical row was attributed by guessing.
     const orgTables = ["roots", "blocks", "spends", "accounts", "ledger", "cards", "transfers", "audit_log"];

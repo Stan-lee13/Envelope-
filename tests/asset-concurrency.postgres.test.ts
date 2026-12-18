@@ -77,6 +77,23 @@ d("asset balance concurrency (real server, multiple connections)", async () => {
     expect((await A.reconcileAssetJournal(o)).ok).toBe(true);
   });
 
+  it("two different references cannot both reverse the same entry, and the loser gets a clean refusal", async () => {
+    const o = await org();
+    const assetId = "fiat:USD";
+    const funded = await A.fundAssetAccount({ orgId: o, ownerKind: "agent", ownerId: "agent-a", assetId, amount: "10", ref: "fund-for-reversal" });
+    const results = await Promise.allSettled([
+      A.reverseJournalEntry({ orgId: o, entryId: funded.entry.id, ref: "rev-a" }),
+      A.reverseJournalEntry({ orgId: o, entryId: funded.entry.id, ref: "rev-b" }),
+    ]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const rejected = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[];
+    expect(rejected).toHaveLength(1);
+    expect(String(rejected[0]!.reason?.message)).toMatch(/already reversed/);
+    expect((await A.journalEntriesFor(o, { kind: "reversal" }))).toHaveLength(1);
+    expect((await bal(o, "agent-a", assetId))?.availableAtomic).toBe("0");
+    expect((await A.reconcileAssetJournal(o)).ok).toBe(true);
+  });
+
   it("concurrent reservations cannot reserve more than the available balance", async () => {
     const o = await org();
     const assetId = "fiat:USD";

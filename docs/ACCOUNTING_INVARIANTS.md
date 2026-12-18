@@ -10,7 +10,7 @@ Each invariant below states where it is enforced and which test proves it. "Serv
 | 3 | Money is exact integer atomic units; no floating-point value is accepted or produced | `lib/assets/amount.ts` (bigint only; rejects numbers, exponents, signs, commas, excess decimals) + `numeric(78,0)` columns | `asset-registry.test.ts` › arithmetic cases; `asset-accounting.test.ts` › "stores and returns exact atomic values beyond Number.MAX_SAFE_INTEGER" |
 | 4 | Decimal precision is per asset (0 for JPY, 2 for fiat, 6 for USDC/USDT, 9 for SOL), not assumed | Registry `decimals`; amount functions use the asset | `asset-registry.test.ts` › exhaustive round-trip; asset separation test |
 | 5 | One ledger account holds exactly one asset; a posting's asset must equal its account's asset | Service check + composite FK `journal_postings(account_id, asset_id) → ledger_accounts(id, asset_id)` | `asset-accounting.test.ts` › "refuses a posting whose asset is not its account's asset…" (service and raw insert) |
-| 6 | Every journal entry balances to zero for **each** asset it touches | Service (`unbalancedAssets`) refuses before insert; `reconcileAssetJournal` re-checks every entry | `asset-accounting.test.ts` › unbalanced entry refused; conversion entry test proves per-asset sum 0 independently |
+| 6 | Every journal entry balances to zero for **each** asset it touches | Service (`unbalancedAssets`) refuses before insert; migration `0020` adds a **deferred constraint trigger** (`journal_postings_balanced`) that refuses an unbalanced entry at commit; `reconcileAssetJournal` re-checks every entry | `asset-accounting.test.ts` › unbalanced entry refused; raw SQL unbalanced entry refused; conversion entry test proves per-asset sum 0 independently |
 | 7 | Across an organization, each asset's postings sum to zero (double entry) | `reconcileAssetJournal` finding `asset_unbalanced`; construction: every entry balances | reconciliation assertions in every accounting test |
 | 8 | A posting is never zero | Service + DB check `journal_postings_non_zero` | "refuses a posting whose asset is not its account's asset, and refuses unbalanced entries" › zero posting |
 | 9 | Entries and postings are immutable; corrections are reversal or adjustment entries | DB triggers `journal_entries_immutable`, `journal_postings_immutable` | "makes journal entries immutable at the database level and corrects only by reversal" (UPDATE/DELETE on both tables refused) |
@@ -20,20 +20,22 @@ Each invariant below states where it is enforced and which test proves it. "Serv
 | 13 | Balances can never be negative (available, reserved, pending, frozen) | Service computes exact new value and refuses overdraw; DB check `asset_balances_non_negative` (defence in depth) | overdraw test (nothing half-posted); reserve/release test |
 | 14 | Reserved funds are not available; available + reserved are separate buckets of the journal | Separate liability accounts per bucket; service updates each bucket by `-atomic`; table check | overdraw/reserve test; concurrency reservation test |
 | 15 | A materialised balance always equals the journal-derived balance of its owner accounts | Service writes entry, postings and balances in one transaction; `reconcileAssetJournal` compares every bucket | every test calls reconcile; drift test shows a tampered balance is reported as `balance_mismatch` and never silently repaired |
-| 16 | One organization cannot post to, read, or reverse another organization's accounts or journal | Service `orgId` checks on account, entry and reversal; RLS policies on four tables | "isolates organizations…" test (posting and reversal refused; scoped reads) |
+| 16 | One organization cannot post to, read, or reverse another organization's accounts or journal | Service `orgId` checks on account, entry and reversal; composite tenant foreign keys added in `0020`; RLS policies on four tables; `journalPostingsFor(entryId, orgId)` requires an organization | "isolates organizations…" test (posting and reversal refused; scoped reads and postings); raw cross-tenant posting refused |
 | 17 | A sender must have a provisioned account; a recipient is provisioned on demand; an unprovisioned sender is never auto-opened | `provisional()` in service | "requires provisioned accounts…" test |
 | 18 | Funding with a named provider rail requires that the asset declares the provider | `fundAssetAccount` checks `asset.providers` | "requires provisioned accounts…" test (`paypal` refused for USDC Solana) |
 | 19 | Concurrent operations on one balance never overdraw or double-credit | Transaction advisory locks in sorted order; transactional updates; unique indexes | `tests/asset-concurrency.postgres.test.ts` (3 tests, real PostgreSQL 16, pool of 8): 10 concurrent debits of 3 from 10 → exactly 3 succeed, balance 1; 8 duplicate fundings → 1; 4 concurrent reserves of 4 from 10 → exactly 2 |
-| 20 | Historical records and existing PayPal/USD behaviour are unchanged | Additive migration only; no edits to existing tables/functions | `scripts/migration-upgrade-check.mjs` checks; existing suite (see implementation report for measured results) |
+| 20 | Historical records and existing PayPal/USD behaviour are unchanged | Additive migrations 0019–0021; no edits to existing tables/functions | `scripts/migration-upgrade-check.mjs` checks; existing suite (see implementation report for measured results) |
+| 21 | Concurrent reversals by different references cannot both succeed | Advisory lock on `asset-journal-reversal|org|entry` plus unique partial index; loser gets a clean 409 | `asset-concurrency.postgres.test.ts` › two concurrent reversals: exactly one succeeds, other `already reversed` |
 
 ## What is not yet enforced (stated plainly)
 
-- **Per-entry balance is a service invariant, not a database constraint or trigger.** A raw SQL insert into
-  `journal_postings` could create an unbalanced entry; `reconcileAssetJournal` would report it
-  (`entry_unbalanced`) and the application never posts one. A deferred constraint trigger could close this in
-  a later migration; it is not claimed here.
-- **Valuation/rate invariants do not exist yet.** A conversion entry balances per asset without any rate;
-  exchange-rate capture, slippage bounds and valuation metadata are Phase 2.
+- **Per-entry balance is now enforced in the database** by migration `0020`'s deferred constraint trigger
+  (`journal_postings_balanced`), as well as by the service and reconciliation. TRUNCATE still bypasses
+  triggers (database-owner operation used by tests/restores).
+- **Valuation/rate invariants** are enforced in the Phase 2 conversion domain (`lib/conversion/`): exact
+  integer rate numerator/denominator, fee in source asset, minimum output and slippage bounds are validated
+  and snapshotted on every conversion. The asset journal itself still stores atomic amounts, not a
+  mark-to-market valuation.
 - **No provider-position coverage yet.** The new journal does not post to `position_entries`; the existing
   provider-position reconciliation remains USD/PayPal-scoped. Linking asset ledger accounts to real provider
   movements comes with the first provider integration.

@@ -115,4 +115,4 @@ The database adds the same shape: `assets.decimals` check (0–36), category/sta
   (symbol/decimals read from the chain) is **not** fetched or verified at runtime yet.
 - No jurisdiction rules are applied; `restrictedJurisdictions` is `null`.
 - Amounts and exact arithmetic are in `lib/assets/amount.ts` and documented in `docs/ACCOUNTING_INVARIANTS.md`.
-- Conversion and provider integration are Phase 2/3 and do not exist yet.
+- Phase 2 adds a provider-neutral conversion domain and a deterministic mock provider (`lib/conversion/`); Phase 3 adds a Flutterwave adapter boundary with strict configuration and live-mode gates. No live provider conversion exists, and no live or sandbox provider test was run. See `docs/CONVERSION_ARCHITECTURE.md` and `docs/PROVIDER_EVALUATION.md`.

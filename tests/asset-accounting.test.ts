@@ -56,6 +56,8 @@ d("multi-asset accounting foundation (real PostgreSQL)", async () => {
 
   it("lets one organization and one agent hold several independent assets without aggregating them", async () => {
     const o = await org();
+    const legacyLedgerBefore = (await getDb().select().from(schema.ledger)).length;
+    const legacyAccountsBefore = (await getDb().select().from(schema.accounts)).length;
     // Four balances with identical or overlapping digits; none may be confused with another.
     await A.fundAssetAccount({ orgId: o, ownerKind: "organization", ownerId: "org-owner", assetId: "fiat:NGN", amount: "500000", ref: "f-ngn" });
     await A.fundAssetAccount({ orgId: o, ownerKind: "organization", ownerId: "org-owner", assetId: "fiat:USD", amount: "200", ref: "f-usd" });
@@ -84,8 +86,8 @@ d("multi-asset accounting foundation (real PostgreSQL)", async () => {
     expect(rec.checked.assets).toBe(4); // NGN, USD, USDC (Solana), USDC (Base)
     expect((await A.assetBalancesFor(o, { assetId: "stablecoin:USDC:solana" })).map((b) => b.availableAtomic).sort()).toEqual(["25000000", "325000000"]);
     // The existing ledger and account tables were not touched by any of this.
-    expect(await getDb().select().from(schema.ledger)).toHaveLength(0);
-    expect(await getDb().select().from(schema.accounts)).toHaveLength(0);
+    expect(await getDb().select().from(schema.ledger)).toHaveLength(legacyLedgerBefore);
+    expect(await getDb().select().from(schema.accounts)).toHaveLength(legacyAccountsBefore);
   });
 
   it("refuses a posting whose asset is not its account's asset, and refuses unbalanced entries", async () => {
@@ -215,7 +217,7 @@ d("multi-asset accounting foundation (real PostgreSQL)", async () => {
     await A.fundAssetAccount({ orgId: o, ownerKind: "agent", ownerId: AGENT("a"), assetId: "fiat:USD", amount: "10", ref: "f-1" });
     const [entry] = await A.journalEntriesFor(o);
     expect(entry).toBeTruthy();
-    const lines = await A.journalPostingsFor(entry!.id);
+    const lines = await A.journalPostingsFor(entry!.id, o);
     expect(lines).toHaveLength(2);
 
     const messageOf = async (p: Promise<unknown>): Promise<string> => {
@@ -235,7 +237,7 @@ d("multi-asset accounting foundation (real PostgreSQL)", async () => {
     expect(rev.entry.reversesEntryId).toBe(entry!.id);
     expect(rev.postings.map((p) => BigInt(String(p.atomic))).sort()).toEqual([-1000n, 1000n]);
     // The original stays exactly as posted; the balance is back to zero.
-    expect(await A.journalPostingsFor(entry!.id)).toEqual(lines);
+    expect(await A.journalPostingsFor(entry!.id, o)).toEqual(lines);
     expect((await A.assetBalanceOf({ orgId: o, ownerKind: "agent", ownerId: AGENT("a"), assetId: "fiat:USD" }))?.availableAtomic).toBe("0");
     await expect(A.reverseJournalEntry({ orgId: o, entryId: entry!.id, ref: "rev-2" })).rejects.toThrow(/already reversed/);
     expect((await A.reconcileAssetJournal(o)).ok).toBe(true);
@@ -277,6 +279,42 @@ d("multi-asset accounting foundation (real PostgreSQL)", async () => {
     expect((await A.journalEntriesFor(o1)).map((e) => e.id)).toEqual([entry!.id]);
     expect((await A.reconcileAssetJournal(o1)).ok).toBe(true);
     expect((await A.reconcileAssetJournal(o2)).ok).toBe(true);
+    // Postings are scoped too: another organization cannot read them by entry id.
+    expect(await A.journalPostingsFor(entry!.id, o2)).toEqual([]);
+  });
+
+  it("enforces tenant matching and per-entry balance in the database, even for raw SQL", async () => {
+    const [o1, o2] = await Promise.all([org(), org()]);
+    const p1 = await A.provisionAssetAccount({ orgId: o1, ownerKind: "agent", ownerId: AGENT("a"), assetId: "fiat:USD" });
+    const p2 = await A.provisionAssetAccount({ orgId: o2, ownerKind: "agent", ownerId: AGENT("b"), assetId: "fiat:USD" });
+    await A.fundAssetAccount({ orgId: o1, ownerKind: "agent", ownerId: AGENT("a"), assetId: "fiat:USD", amount: "10", ref: "f-1" });
+    const [entry] = await A.journalEntriesFor(o1);
+    const messageOf = async (fn: () => Promise<unknown>): Promise<string> => {
+      try { await fn(); return ""; } catch (e) {
+        const err = e as { message?: string; cause?: { message?: string; cause?: { message?: string } } };
+        return `${err.message ?? ""} ${err.cause?.message ?? ""} ${err.cause?.cause?.message ?? ""}`;
+      }
+    };
+    // A raw posting cannot mix organizations, even if every single-column FK would otherwise pass.
+    const crossOrg = await messageOf(() => getDb().execute(sql`
+      insert into journal_postings (org_id, entry_id, account_id, asset_id, atomic)
+      values (${o1}, ${entry!.id}, ${p2.accounts.available}, 'fiat:USD', 1)
+    `));
+    expect(crossOrg).toMatch(/journal_postings_account_org_fk|foreign key/i);
+    // A raw unbalanced entry is refused at commit by the deferred constraint trigger.
+    const rawUnbalanced = await messageOf(() => getDb().transaction(async (tx) => {
+      const [raw] = await tx.execute(sql`
+        insert into journal_entries (org_id, kind, ref, description, fingerprint)
+        values (${o1}, 'adjustment', 'raw-unbalanced', '', 'x') returning id
+      `) as unknown as Array<{ id: number | string }>;
+      await tx.execute(sql`
+        insert into journal_postings (org_id, entry_id, account_id, asset_id, atomic)
+        values (${o1}, ${Number(raw!.id)}, ${p1.accounts.available}, 'fiat:USD', 5)
+      `);
+    }));
+    expect(rawUnbalanced).toMatch(/does not balance for asset/i);
+    expect(await A.journalEntriesFor(o1, { ref: "raw-unbalanced" })).toHaveLength(0);
+    expect((await A.reconcileAssetJournal(o1)).ok).toBe(true);
   });
 
   it("reconciliation catches a balance that drifts from the journal, and never repairs it silently", async () => {

@@ -129,11 +129,11 @@ const BUCKETS: readonly BalanceBucket[] = ["available", "reserved", "pending", "
  * Open (once) the four bucket accounts and balance row for one organization/owner/asset. Idempotent.
  * One agent or organization can hold many independent assets: each asset has its own accounts and row.
  */
-export async function provisionAssetAccount(a: { orgId: string; ownerKind: BalanceOwnerKind; ownerId: string; assetId: string }): Promise<ProvisionedAccount> {
+export async function provisionAssetAccount(a: { orgId: string; ownerKind: BalanceOwnerKind; ownerId: string; assetId: string }, outer?: Tx): Promise<ProvisionedAccount> {
   assertOrg(a.orgId);
   assertOwner(a.ownerKind, a.ownerId);
   const asset = accountingAsset(a.assetId);
-  return getDb().transaction(async (tx) => {
+  const run = async (tx: Tx) => {
     const accounts = {} as Record<BalanceBucket, string>;
     for (const bucket of BUCKETS) {
       const row = await ensureLedgerAccount({
@@ -146,7 +146,8 @@ export async function provisionAssetAccount(a: { orgId: string; ownerKind: Balan
     }
     await tx.insert(assetBalances).values({ orgId: a.orgId, ownerKind: a.ownerKind, ownerId: a.ownerId, assetId: asset.id }).onConflictDoNothing();
     return { orgId: a.orgId, ownerKind: a.ownerKind, ownerId: a.ownerId, assetId: asset.id, accounts };
-  });
+  };
+  return outer ? run(outer) : getDb().transaction(run);
 }
 
 // ---------------------------------------------------------------------------
@@ -268,10 +269,11 @@ export async function postJournalEntry(input: JournalInput, outer?: Tx): Promise
   }
 
   const run = async (tx: Tx): Promise<PostedEntry> => {
-    // Lock in a fixed order: the idempotency key plus each affected owner/asset balance row (one lock per
-    // row, even when several buckets of it move).
+    // Lock in a fixed order: the idempotency key, the reversal target key (so two different references
+    // cannot both reverse the same entry), plus each affected owner/asset balance row.
     const balanceLocks = [...new Set([...effects.values()].map((e) => `asset-balance|${input.orgId}|${e.ownerKind}|${e.ownerId}|${e.assetId}`))];
-    const keys = [`asset-journal|${input.orgId}|${kind}|${input.ref}`, ...balanceLocks].sort();
+    const reversalLocks = reversesEntryId !== null ? [`asset-journal-reversal|${input.orgId}|${reversesEntryId}`] : [];
+    const keys = [`asset-journal|${input.orgId}|${kind}|${input.ref}`, ...reversalLocks, ...balanceLocks].sort();
     for (const key of keys) await lockKey(tx, key);
 
     const existing = await tx.query.journalEntries.findFirst({
@@ -289,6 +291,7 @@ export async function postJournalEntry(input: JournalInput, outer?: Tx): Promise
       const original = await tx.query.journalEntries.findFirst({ where: eq(journalEntries.id, reversesEntryId) });
       if (!original) throw new UserFacingError(`Journal entry ${reversesEntryId} does not exist.`, 404);
       if (original.orgId !== input.orgId) throw new UserFacingError("A journal entry cannot be reversed by another organization.", 403);
+      if (original.kind === "reversal") throw new UserFacingError("A reversal entry cannot itself be reversed; post a new adjustment entry.", 422);
       const already = await tx.query.journalEntries.findFirst({ where: eq(journalEntries.reversesEntryId, reversesEntryId) });
       if (already) throw new UserFacingError(`Journal entry ${reversesEntryId} was already reversed by entry ${already.id}.`, 409);
     }
@@ -363,19 +366,19 @@ function atomicInput(amount: string | bigint, assetId: string): bigint {
 export async function fundAssetAccount(a: {
   orgId: string; ownerKind: BalanceOwnerKind; ownerId: string; assetId: string; amount: string | bigint;
   ref: string; rail?: string; memo?: string;
-}): Promise<PostedEntry> {
+}, outer?: Tx): Promise<PostedEntry> {
   const asset = accountingAsset(a.assetId);
   const amount = atomicInput(a.amount, asset.id);
   if (amount <= 0n) throw new UserFacingError("Funding must be a positive amount.", 422);
   if (a.rail && !asset.providers.includes(a.rail)) {
     throw new UserFacingError(`${a.rail} is not registered as supporting ${asset.id}; refusing to record a provider arrival for it.`, 422);
   }
-  const owner = await provisionAssetAccount({ orgId: a.orgId, ownerKind: a.ownerKind, ownerId: a.ownerId, assetId: asset.id });
+  const owner = await provisionAssetAccount({ orgId: a.orgId, ownerKind: a.ownerKind, ownerId: a.ownerId, assetId: asset.id }, outer);
   const sourceCode = a.rail ? `asset:provider:${a.rail}:${asset.id}` : `asset:operator:${asset.id}`;
   const source = await ensureLedgerAccount({
     orgId: a.orgId, code: sourceCode, name: a.rail ? `${a.rail} ${asset.id} holdings` : `Operator ${asset.id} funding`,
     type: "asset", assetId: asset.id,
-  });
+  }, outer ?? getDb());
   return postJournalEntry({
     orgId: a.orgId, kind: "funding", ref: a.ref, description: a.memo ?? `Funding ${asset.id}`,
     postings: [
@@ -383,32 +386,31 @@ export async function fundAssetAccount(a: {
       { accountId: owner.accounts.available, assetId: asset.id, atomic: -amount, memo: "owner available" },
     ],
     metadata: { fundingSource: a.rail ?? "operator" },
-  });
+  }, outer);
 }
 
 /** Move value of ONE asset between two provisioned owners in the same organization (internal book transfer). */
 export async function transferAsset(a: {
   orgId: string; from: { ownerKind: BalanceOwnerKind; ownerId: string }; to: { ownerKind: BalanceOwnerKind; ownerId: string };
   assetId: string; amount: string | bigint; ref: string; memo?: string;
-}): Promise<PostedEntry> {
+}, outer?: Tx): Promise<PostedEntry> {
   const asset = accountingAsset(a.assetId);
   const amount = atomicInput(a.amount, asset.id);
   if (amount <= 0n) throw new UserFacingError("A transfer must be a positive amount.", 422);
   if (a.from.ownerKind === a.to.ownerKind && a.from.ownerId === a.to.ownerId) throw new UserFacingError("A transfer needs two different owners.", 422);
-  const from = await provisional(a.orgId, a.from, asset.id);
-  const to = await provisionAssetAccount({ orgId: a.orgId, ownerKind: a.to.ownerKind, ownerId: a.to.ownerId, assetId: asset.id });
+  const from = await provisional(a.orgId, a.from, asset.id, outer ?? getDb());
+  const to = await provisionAssetAccount({ orgId: a.orgId, ownerKind: a.to.ownerKind, ownerId: a.to.ownerId, assetId: asset.id }, outer);
   return postJournalEntry({
     orgId: a.orgId, kind: "transfer", ref: a.ref, description: a.memo ?? `Transfer ${asset.id}`,
     postings: [
       { accountId: from.accounts.available, assetId: asset.id, atomic: amount, memo: "from available" },
       { accountId: to.accounts.available, assetId: asset.id, atomic: -amount, memo: "to available" },
     ],
-  });
+  }, outer);
 }
 
 /** Require the sender's accounts to exist; never auto-open a sender, so an unknown owner cannot send. */
-async function provisional(orgId: string, o: { ownerKind: BalanceOwnerKind; ownerId: string }, assetId: string): Promise<ProvisionedAccount> {
-  const db = getDb();
+async function provisional(orgId: string, o: { ownerKind: BalanceOwnerKind; ownerId: string }, assetId: string, db: Q = getDb()): Promise<ProvisionedAccount> {
   const accounts = {} as Record<BalanceBucket, string>;
   for (const bucket of BUCKETS) {
     const row = await db.query.ledgerAccounts.findFirst({ where: and(eq(ledgerAccounts.orgId, orgId), eq(ledgerAccounts.code, `liability:${o.ownerKind}:${o.ownerId}:${bucket}:${assetId}`)) });
@@ -423,55 +425,56 @@ async function provisional(orgId: string, o: { ownerKind: BalanceOwnerKind; owne
 /** Reserve part of an owner's available balance for one asset. Reserved funds cannot be spent as available. */
 export async function reserveAsset(a: {
   orgId: string; ownerKind: BalanceOwnerKind; ownerId: string; assetId: string; amount: string | bigint; ref: string; memo?: string;
-}): Promise<PostedEntry> {
+}, outer?: Tx): Promise<PostedEntry> {
   const asset = accountingAsset(a.assetId);
   const amount = atomicInput(a.amount, asset.id);
   if (amount <= 0n) throw new UserFacingError("A reservation must be a positive amount.", 422);
-  const owner = await provisional(a.orgId, a, asset.id);
+  const owner = await provisional(a.orgId, a, asset.id, outer ?? getDb());
   return postJournalEntry({
     orgId: a.orgId, kind: "reserve", ref: a.ref, description: a.memo ?? `Reserve ${asset.id}`,
     postings: [
       { accountId: owner.accounts.available, assetId: asset.id, atomic: amount, memo: "from available" },
       { accountId: owner.accounts.reserved, assetId: asset.id, atomic: -amount, memo: "to reserved" },
     ],
-  });
+  }, outer);
 }
 
 /** Release a reservation back to the owner's available balance. */
 export async function releaseAssetReserve(a: {
   orgId: string; ownerKind: BalanceOwnerKind; ownerId: string; assetId: string; amount: string | bigint; ref: string; memo?: string;
-}): Promise<PostedEntry> {
+}, outer?: Tx): Promise<PostedEntry> {
   const asset = accountingAsset(a.assetId);
   const amount = atomicInput(a.amount, asset.id);
   if (amount <= 0n) throw new UserFacingError("A release must be a positive amount.", 422);
-  const owner = await provisional(a.orgId, a, asset.id);
+  const owner = await provisional(a.orgId, a, asset.id, outer ?? getDb());
   return postJournalEntry({
     orgId: a.orgId, kind: "release", ref: a.ref, description: a.memo ?? `Release ${asset.id}`,
     postings: [
       { accountId: owner.accounts.reserved, assetId: asset.id, atomic: amount, memo: "from reserved" },
       { accountId: owner.accounts.available, assetId: asset.id, atomic: -amount, memo: "to available" },
     ],
-  });
+  }, outer);
 }
 
 /**
  * Reverse one entry by posting its exact opposite under a new entry. The original stays untouched; an entry
  * can be reversed at most once. Every asset in the reversal balances because the original did.
  */
-export async function reverseJournalEntry(a: { orgId: string; entryId: number; ref: string; reason?: string }): Promise<PostedEntry> {
+export async function reverseJournalEntry(a: { orgId: string; entryId: number; ref: string; reason?: string }, outer?: Tx): Promise<PostedEntry> {
   assertOrg(a.orgId);
-  const db = getDb();
+  const db = outer ?? getDb();
   const original = await db.query.journalEntries.findFirst({ where: eq(journalEntries.id, a.entryId) });
   if (!original) throw new UserFacingError(`Journal entry ${a.entryId} does not exist.`, 404);
   if (original.orgId !== a.orgId) throw new UserFacingError("A journal entry cannot be reversed by another organization.", 403);
   if (original.kind === "reversal") throw new UserFacingError("A reversal entry cannot itself be reversed; post a new adjustment entry.", 422);
-  const lines = await db.select().from(journalPostings).where(eq(journalPostings.entryId, original.id)).orderBy(asc(journalPostings.id));
+  const lines = await db.select().from(journalPostings).where(and(eq(journalPostings.entryId, original.id), eq(journalPostings.orgId, a.orgId))).orderBy(asc(journalPostings.id));
+  if (lines.length === 0) throw new UserFacingError(`Journal entry ${a.entryId} has no postings to reverse.`, 422);
   return postJournalEntry({
     orgId: a.orgId, kind: "reversal", ref: a.ref, reversesEntryId: original.id,
     description: a.reason ?? `Reversal of journal entry ${original.id}`,
     postings: lines.map((l) => ({ accountId: l.accountId, assetId: l.assetId, atomic: -parseSignedAtomic(String(l.atomic)), memo: `reversal: ${l.memo}`.slice(0, 200) })),
     metadata: { reversesEntryId: original.id },
-  });
+  }, outer);
 }
 
 // ---------------------------------------------------------------------------
@@ -497,6 +500,8 @@ function balanceView(row: typeof assetBalances.$inferSelect): AssetBalanceView {
 /** All asset balances for an organization, optionally one owner or one asset. */
 export async function assetBalancesFor(orgId: string, filter: { ownerKind?: BalanceOwnerKind; ownerId?: string; assetId?: string } = {}): Promise<AssetBalanceView[]> {
   assertOrg(orgId);
+  if (filter.ownerKind) assertOwner(filter.ownerKind, filter.ownerId ?? "any");
+  if (filter.assetId) accountingAsset(filter.assetId);
   const rows = await getDb().select().from(assetBalances).where(and(
     eq(assetBalances.orgId, orgId),
     ...(filter.ownerKind ? [eq(assetBalances.ownerKind, filter.ownerKind)] : []),
@@ -509,6 +514,8 @@ export async function assetBalancesFor(orgId: string, filter: { ownerKind?: Bala
 /** One balance, or null when that owner has never been provisioned for the asset. */
 export async function assetBalanceOf(a: { orgId: string; ownerKind: BalanceOwnerKind; ownerId: string; assetId: string }): Promise<AssetBalanceView | null> {
   assertOrg(a.orgId);
+  assertOwner(a.ownerKind, a.ownerId);
+  accountingAsset(a.assetId);
   const row = await getDb().query.assetBalances.findFirst({ where: and(
     eq(assetBalances.orgId, a.orgId), eq(assetBalances.ownerKind, a.ownerKind), eq(assetBalances.ownerId, a.ownerId), eq(assetBalances.assetId, a.assetId),
   ) });
@@ -521,19 +528,22 @@ export async function journalEntriesFor(orgId: string, filter: { kind?: JournalK
   const db = getDb();
   if (filter.assetId) {
     accountingAsset(filter.assetId);
-    const rows = await db.select({ entry: journalEntries }).from(journalEntries)
-      .innerJoin(journalPostings, eq(journalPostings.entryId, journalEntries.id))
-      .where(and(eq(journalEntries.orgId, orgId), eq(journalPostings.assetId, filter.assetId), ...(filter.kind ? [eq(journalEntries.kind, filter.kind)] : []), ...(filter.ref ? [eq(journalEntries.ref, filter.ref)] : [])))
+    const ids = db.select({ id: journalPostings.entryId }).from(journalPostings)
+      .where(and(eq(journalPostings.orgId, orgId), eq(journalPostings.assetId, filter.assetId)));
+    return db.select().from(journalEntries)
+      .where(and(eq(journalEntries.orgId, orgId), inArray(journalEntries.id, ids), ...(filter.kind ? [eq(journalEntries.kind, filter.kind)] : []), ...(filter.ref ? [eq(journalEntries.ref, filter.ref)] : [])))
       .orderBy(asc(journalEntries.id)).limit(Math.min(500, Math.max(1, filter.limit ?? 200)));
-    return [...new Map(rows.map((r) => [r.entry.id, r.entry])).values()];
   }
   return db.select().from(journalEntries).where(and(
     eq(journalEntries.orgId, orgId), ...(filter.kind ? [eq(journalEntries.kind, filter.kind)] : []), ...(filter.ref ? [eq(journalEntries.ref, filter.ref)] : []),
   )).orderBy(asc(journalEntries.id)).limit(Math.min(500, Math.max(1, filter.limit ?? 200)));
 }
 
-export async function journalPostingsFor(entryId: number): Promise<JournalPosting[]> {
-  return getDb().select().from(journalPostings).where(eq(journalPostings.entryId, entryId)).orderBy(asc(journalPostings.id));
+export async function journalPostingsFor(entryId: number, orgId: string): Promise<JournalPosting[]> {
+  assertOrg(orgId);
+  return getDb().select().from(journalPostings)
+    .where(and(eq(journalPostings.entryId, entryId), eq(journalPostings.orgId, orgId)))
+    .orderBy(asc(journalPostings.id));
 }
 
 export type JournalFinding = { code: "entry_unbalanced" | "asset_unbalanced" | "balance_mismatch" | "negative_balance" | "orphan_balance"; detail: string; ref: string };
@@ -554,13 +564,15 @@ export type JournalReconciliation = {
  */
 export async function reconcileAssetJournal(orgId: string): Promise<JournalReconciliation> {
   assertOrg(orgId);
-  const db = getDb();
+  // One repeatable-read snapshot: a concurrent posting must not make the four reads disagree and produce
+  // a false finding. The check is read-only and never repairs anything.
+  return getDb().transaction(async (tx) => {
   const findings: JournalFinding[] = [];
   const [entries, posts, balances, accts] = await Promise.all([
-    db.select().from(journalEntries).where(eq(journalEntries.orgId, orgId)),
-    db.select().from(journalPostings).where(eq(journalPostings.orgId, orgId)),
-    db.select().from(assetBalances).where(eq(assetBalances.orgId, orgId)),
-    db.select().from(ledgerAccounts).where(eq(ledgerAccounts.orgId, orgId)),
+    tx.select().from(journalEntries).where(eq(journalEntries.orgId, orgId)),
+    tx.select().from(journalPostings).where(eq(journalPostings.orgId, orgId)),
+    tx.select().from(assetBalances).where(eq(assetBalances.orgId, orgId)),
+    tx.select().from(ledgerAccounts).where(eq(ledgerAccounts.orgId, orgId)),
   ]);
 
   // 1. Per-entry, per-asset balance.
@@ -610,9 +622,13 @@ export async function reconcileAssetJournal(orgId: string): Promise<JournalRecon
   }
   for (const [k, v] of derived) {
     if (v === 0n) continue;
-    const [ownerKind, ownerId, assetId] = k.split("|");
+    const parts = k.split("|");
+    const bucket = parts.pop();
+    const assetId = parts.pop();
+    const ownerKind = parts.shift() ?? "";
+    const ownerId = parts.join("|");
     if (!balanceKeys.has(`${ownerKind}|${ownerId}|${assetId}`)) {
-      findings.push({ code: "orphan_balance", ref: k, detail: `The journal has a non-zero balance for ${ownerKind} ${ownerId} in ${assetId}, but there is no balance row.` });
+      findings.push({ code: "orphan_balance", ref: k, detail: `The journal has a non-zero ${bucket} balance for ${ownerKind} ${ownerId} in ${assetId}, but there is no balance row.` });
     }
   }
 
@@ -620,6 +636,7 @@ export async function reconcileAssetJournal(orgId: string): Promise<JournalRecon
     ok: findings.length === 0, findings,
     checked: { entries: entries.length, postings: posts.length, balances: balances.length, assets: perAsset.size },
   };
+  }, { isolationLevel: "repeatable read" });
 }
 
 /** Read the asset row from the database (used to verify the seeded registry agrees with code). */

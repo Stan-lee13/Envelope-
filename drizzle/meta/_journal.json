@@ -141,6 +141,20 @@
       "when": 1796950000000,
       "tag": "0019_multi_asset_foundation",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1796960000000,
+      "tag": "0020_phase1_integrity",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796963600000,
+      "tag": "0021_conversion_domain",
+      "breakpoints": true
     }
   ]
 }

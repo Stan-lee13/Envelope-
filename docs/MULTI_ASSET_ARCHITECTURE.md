@@ -74,6 +74,13 @@ journal_entries ──< journal_postings >── ledger_accounts
 any `UPDATE` or `DELETE`. Corrections are reversal or adjustment entries. (TRUNCATE is not blocked; it is a
 database-owner administrative operation used by tests and restores, not an application path.)
 
+**Phase 1 audit hardening (migration 0020):** composite foreign keys make a posting's organization match both
+its entry and its account; a tightened check requires owner-mapped accounts to be liability accounts and
+non-liability accounts to carry no owner fields; a deferred constraint trigger (`journal_postings_balanced`)
+refuses a commit where any entry does not balance per asset; advisory locks on reversals make concurrent
+reversals of one entry resolve to one success and one clean `already reversed` refusal; reconciliation runs in
+one repeatable-read snapshot; `journalPostingsFor` requires an organization.
+
 **RLS:** enabled on `ledger_accounts`, `asset_balances`, `journal_entries`, `journal_postings` with the same
 policy shape as migrations 0016/0018: a request-role transaction sees only rows whose `org_id` equals
 `current_setting('envelope.org_id', true)`; an unset context reads nothing. Like 0018, grants for the request
@@ -117,7 +124,7 @@ Accounts are created once by code (deterministic id from `sha256(orgId|code)`):
 | `postJournalEntry(input)` | Generic balanced entry. Validates accounts, assets, balance, idempotency; updates materialised balances atomically. |
 | `reverseJournalEntry({orgId, entryId, ref, reason?})` | Posts the negated postings as a new `reversal` entry, once. The original is untouched. |
 | `assetBalanceOf` / `assetBalancesFor` | Read materialised balances with atomic and formatted decimal strings. |
-| `journalEntriesFor` / `journalPostingsFor` | Read entries/postings, optionally by kind/ref/asset. |
+| `journalEntriesFor` / `journalPostingsFor(entryId, orgId)` | Read entries (optionally by kind/ref/asset) and postings, always scoped to the organization. |
 | `reconcileAssetJournal(orgId)` | Read-only proof: per-entry per-asset balance, per-asset total, every materialised bucket equals the journal, no negative/orphan balances. |
 | `assetRows()` | Read the seeded `assets` rows (used to verify code/DB registry agreement). |
 
@@ -150,8 +157,8 @@ and rate data are Phase 2 (`conversion` domain).
 ## 7. Concurrency
 
 Every posting takes transaction-scoped advisory locks in a fixed sorted order: the idempotency key
-(`asset-journal|org|kind|ref`) and each affected owner/asset balance row
-(`asset-balance|org|kind|owner|asset`). It then reads the current balance, computes the exact new value and
+(`asset-journal|org|kind|ref`), the reversal target key when reversing (`asset-journal-reversal|org|entry`),
+and each affected owner/asset balance row (`asset-balance|org|kind|owner|asset`). It then reads the current balance, computes the exact new value and
 writes the entry, postings and balances in one transaction. Concurrent debits of one balance serialise; the
 losers see the updated balance and are refused if it is insufficient. Duplicate references serialise on the
 idempotency key, so one entry is created and the rest return it as `duplicate: true`. Proven against

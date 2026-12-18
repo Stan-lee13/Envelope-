@@ -123,5 +123,5 @@ export function sumAtomic(values: readonly bigint[]): bigint {
 
 /** Assert an asset id is valid and registered; re-exported here for callers that only import amounts. */
 export function assertAsset(assetId: string): void {
-  if (!requireAsset(assetId)) throw new AssetError(`Unknown asset: ${assetId}`);
+  requireAsset(assetId);
 }
