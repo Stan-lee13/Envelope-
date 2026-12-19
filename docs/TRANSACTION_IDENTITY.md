@@ -57,8 +57,9 @@ integration exists for that rail. It is shown as empty on purpose, not filled wi
   `legacy-usd-opening:<agent>`, with metadata `{ bridge: "legacy-usd-v1", agent, legacyAtomic }`. It then inserts
   the bridge row and replans inside the same transaction; an unfinished row rolls everything back. Repeating the
   call posts nothing and returns `duplicate: true`. It refuses negative/invalid legacy balances, a negative
-  difference (journal already above legacy), and a changed balance after bridging (`bridged_changed`); a second
-  opening is never posted.
+  difference (journal already above legacy), a broken/reversed/missing opening entry, and a legacy change that
+  has no mirrored journal entry (`bridged_changed`); a second opening is never posted. Asset-journal-only
+  activity after the bridge (conversion, transfer, spending) is allowed and does not invalidate the bridge.
 - **One-count proof in reconciliation:** `unifiedReconciliation` now returns `bridgeRecords` and `doubleCount`.
   A bridged account is counted from the asset journal only; an unbridged legacy account is counted from legacy
   only. `authoritativeUsdAtomic = legacyCountedMinor + assetJournalCountedAtomic` (asset journal excludes
@@ -68,7 +69,9 @@ integration exists for that rail. It is shown as empty on purpose, not filled wi
   provider positions.
 - **Bridge entry checks:** reconciliation verifies every bridge row against its opening journal entry. Missing,
   reversed or metadata-mismatched entries are errors (`bridge_entry_missing`, `bridge_entry_reversed`,
-  `bridge_entry_mismatch`). A post-bridge legacy change is `legacy_bridged_balance_changed`.
+  `bridge_entry_mismatch`). An orphan bridge record is a warning (`legacy_bridge_orphaned`). A legacy change
+  that is not covered by a mirror is `legacy_bridged_balance_changed`. Negative or invalid legacy balances are
+  listed in `doubleCount.invalidLegacyAgents` and never reduce the authoritative USD total.
 - **Operator route:** `POST /api/accounting/bridge/legacy-usd` (operator bearer `ENVELOPE_OPERATOR_SECRET`, 503 when
   unset, 403 without it) runs the bridge for the organization named in the body. It moves no provider money and
   changes no legacy account or ledger row.
@@ -77,13 +80,38 @@ integration exists for that rail. It is shown as empty on purpose, not filled wi
   double-count arithmetic, post-bridge change refusal, diverged-balance refusal and reversed opening entry
   detection.
 
-## Next Stage 2/3 items
+## Stage 3: mirrored live USD account movements
 
-1. **Asset-aware authority.** The signed Envelope carries fiat-style caps. Autonomous agent conversions and
-   non-fiat agent spending need a versioned, signed authority that names asset, network, provider and fee ceiling
-   (Stage 8.2 / 4.3), before any autonomous agent conversion route is exposed.
-2. **Live PayPal flows in the asset journal.** The bridge lifts existing USD balances into the journal. New
-   captures, payouts, refunds and fees still post to the legacy books and `position_entries`; wiring those live
-   events into the asset journal under shared idempotent references is the next vertical loop (Stage 3).
+`lib/accounting/legacy-mirror.ts` mirrors new legacy USD agent balance movements into the asset journal for
+**bridged** accounts, inside the same database transaction as the legacy ledger insert. Each mirrored row posts
+one balanced `fiat:USD` journal entry under the deterministic reference `legacy-usd-mirror:<legacy ledger row id>`
+with metadata `{ mirror: "legacy-usd-mirror-v1", agent, ledgerId, legacyKind, legacyRef, rail, deltaMinor }`.
+A credit to the agent debits the rail clearing account `asset:provider:<rail>:fiat:USD` and credits the agent's
+available bucket; a debit does the opposite. One legacy USD minor unit is one atomic unit.
+
+Wired live paths: held-account capture income, internal book transfers (`transfer_out`/`transfer_in`), card
+charges, payouts/withdrawals, payout reversals, refunds and refund reversals. Unbridged accounts and non-USD
+currencies are not mirrored: unbridged balances are lifted once by the controlled opening bridge. External
+provider positions (`position_entries`) stay in their own book; this loop closes the internal USD account
+liability only.
+
+Post-bridge bridge validity uses the mirrored delta: expected legacy balance = opening legacy amount + sum of
+mirrored deltas for the agent. An asset-only change (conversion, asset transfer) is valid. A legacy balance
+change without a matching mirror stays `bridged_changed` and is refused. `unifiedReconciliation` still counts a
+bridged owner from the asset journal only, so mirrored flows are never counted twice.
+
+**Tests:** `tests/legacy-mirror.postgres.test.ts` runs a simulated PayPal capture into a bridged held account,
+a book transfer to an unbridged agent, then the remaining bridge opening, and proves one count per owner, no
+double count and idempotent mirror entries. `tests/conversion-authority.postgres.test.ts` runs the bridge →
+signed-agent conversion loop. `tests/migrations-0023-0024.postgres.test.ts` checks the new schema constraints and
+RLS. All three require `TEST_DATABASE_URL` (real PostgreSQL).
+
+## Next Stage 3/4 items
+
+1. **Asset-aware authority** is implemented for conversions (`lib/conversion/authority.ts`): signed chain,
+   attenuation, intent, per-block aggregate budget under an authority lock, and `POST /api/conversions/agent`.
+2. **Live PayPal flows in the asset journal** now cover internal USD agent balance movements for bridged
+   accounts. Remaining: reconcile provider-position fee/float accounts with asset-journal provider accounts,
+   mirror non-USD legacy flows (no mapping exists yet), and wire live provider flows into proof/receipt graphs.
 3. **Fees and float:** fee exposure is visible in the position and reconciliation, but no fee rate is inferred;
    fee recovery or a provider-specific reserve needs real provider data.

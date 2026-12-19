@@ -18,6 +18,10 @@ export {
   postJournalEntry, provisionAssetAccount, reconcileAssetJournal, releaseAssetReserve, reserveAsset, reverseJournalEntry, transferAsset, unbalancedAssets,
 } from "./journal";
 export type { AssetBalanceView, JournalFinding, JournalInput, JournalReconciliation, LedgerAccountSpec, PostedEntry, PostingRequest, ProvisionedAccount } from "./journal";
+export {
+  LEGACY_MIRROR_ASSET_ID, LEGACY_MIRROR_METADATA, legacyMirrorRef, mirrorLegacyUsdLedgerEntry,
+  type LegacyLedgerMovement, type LegacyMirrorResult,
+} from "./legacy-mirror";
 export { conversionTransactionIdentity, paymentTransactionIdentity, publicTransactionIdentity, TRANSACTION_ID_VERSION } from "./transaction";
 export type { TransactionIdentity, TransactionProviderRef } from "./transaction";
 export { assessLiquidity, liquidityBufferMinor, parseLiquidityBuffer, spendableAtProvider } from "./liquidity";

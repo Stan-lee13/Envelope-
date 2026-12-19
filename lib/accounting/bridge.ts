@@ -25,6 +25,7 @@ import { getDb } from "../db";
 import { accounts, assetBalances, journalEntries, legacyUsdBridge, roots, type LegacyUsdBridgeRow } from "../db/schema";
 import { UserFacingError } from "../errors";
 import { assetBalancesFor, fundAssetAccount, reconcileAssetJournal, type AssetBalanceView, type JournalReconciliation } from "./journal";
+import { LEGACY_MIRROR_METADATA } from "./legacy-mirror";
 import { liquidityBufferMinor } from "./liquidity";
 import { positionsFor, type Position } from "./positions";
 
@@ -35,7 +36,11 @@ export const LEGACY_USD_ASSET_ID = "fiat:USD" as const;
 export type LegacyBridgeAccount = { agent: string; orgId?: string | null; balanceMinor: number };
 export type BridgeAssetBalance = Pick<AssetBalanceView, "ownerKind" | "ownerId" | "assetId" | "availableAtomic" | "reservedAtomic" | "pendingAtomic" | "frozenAtomic">;
 
-export type LegacyBridgeRecord = { agent: string; legacyAtomic: string; openingEntryId: number; openingRef: string };
+export type LegacyBridgeRecord = {
+  agent: string; legacyAtomic: string; openingEntryId: number; openingRef: string;
+  /** Sum of legacy USD ledger movements mirrored into the asset journal after the bridge (internal preview input). */
+  mirroredDeltaAtomic?: string;
+};
 
 export type LegacyBridgeRow = {
   agent: string;
@@ -106,15 +111,18 @@ export function planLegacyUsdBridge(a: {
       status = "investigate";
       note = "The legacy balance is negative or not an integer; it cannot be bridged and must be investigated.";
     } else if (bridge) {
-      // The bridge records the opening balance and freezes the legacy book for this account. The asset journal
-      // balance is expected to change after the bridge (conversions, transfers, spending), so only a legacy
-      // balance change is a bridge conflict. A missing, altered or reversed opening entry is reported by
-      // `bridgeEntryFindings` and refused by the bridge itself.
-      const legacyChanged = legacyAtomic.toString() !== bridge.legacyAtomic;
+      // The bridge records the opening balance and binds the legacy book for this account to the asset journal.
+      // A legacy USD movement is valid only when it was mirrored into the asset journal in the same transaction
+      // (its delta is in `mirroredDeltaAtomic`). Asset-journal-only activity (conversion, transfer, spending) is
+      // allowed and changes the asset balance without changing the legacy balance. A missing, altered or
+      // reversed opening entry is reported by `bridgeEntryFindings` and refused by the bridge itself.
+      const mirrored = BigInt(bridge.mirroredDeltaAtomic ?? "0");
+      const expectedLegacy = BigInt(bridge.legacyAtomic) + mirrored;
+      const legacyChanged = legacyAtomic !== expectedLegacy;
       status = legacyChanged ? "bridged_changed" : "bridged";
       note = legacyChanged
-        ? `This account was bridged at ${bridge.legacyAtomic} atomic units (entry ${bridge.openingEntryId}), but the legacy balance is now ${legacyAtomic}. A second opening is refused; review the legacy change and mirror or reconcile it.`
-        : `Bridged by opening entry ${bridge.openingEntryId} (${bridge.openingRef}). The asset journal currently holds ${asset}; post-bridge asset activity is allowed. Counted from the asset journal, not from legacy balances.`;
+        ? `This account was bridged at ${bridge.legacyAtomic} atomic units (entry ${bridge.openingEntryId}). Mirrored post-bridge movements account for ${mirrored}, so the expected legacy balance is ${expectedLegacy}, but the legacy books hold ${legacyAtomic}. A second opening is refused; review the difference.`
+        : `Bridged by opening entry ${bridge.openingEntryId} (${bridge.openingRef}). Mirrored post-bridge movements total ${mirrored}. The asset journal currently holds ${asset}; post-bridge asset activity is allowed. Counted from the asset journal, not from legacy balances.`;
     } else if (delta === 0n) {
       status = "matched";
       note = "The asset journal already matches this legacy account for the mapped owner.";
@@ -145,17 +153,34 @@ export function planLegacyUsdBridge(a: {
   };
 }
 
+/** Sum mirrored legacy ledger movements per agent for this organization, from journal metadata. */
+async function mirroredLegacyDeltas(orgId: string, db: Pick<ReturnType<typeof getDb>, "select">): Promise<Map<string, bigint>> {
+  const rows = await db.select({ metadata: journalEntries.metadata }).from(journalEntries)
+    .where(and(eq(journalEntries.orgId, orgId), sql`${journalEntries.metadata}->>'mirror' = ${LEGACY_MIRROR_METADATA}`));
+  const out = new Map<string, bigint>();
+  for (const row of rows) {
+    const meta = (row.metadata ?? {}) as { agent?: unknown; deltaMinor?: unknown };
+    if (typeof meta.agent !== "string" || !meta.agent) continue;
+    const delta = typeof meta.deltaMinor === "number" ? meta.deltaMinor : Number(meta.deltaMinor);
+    if (!Number.isSafeInteger(delta)) continue;
+    out.set(meta.agent, (out.get(meta.agent) ?? 0n) + BigInt(delta));
+  }
+  return out;
+}
+
 /** Read the organization's legacy USD accounts, bridge records and asset-journal balances, then return the preview. */
 export async function previewLegacyUsdBridge(orgId: string): Promise<LegacyBridgePlan> {
   if (!orgId || !orgId.trim()) throw new Error("A bridge preview needs an organization.");
   const db = getDb();
-  const [accts, balances, bridges] = await Promise.all([
+  const [accts, balances, bridges, deltas] = await Promise.all([
     db.select({ agent: accounts.agent, orgId: accounts.orgId, balanceMinor: accounts.balanceMinor })
       .from(accounts).where(eq(accounts.orgId, orgId)).orderBy(asc(accounts.agent)),
     assetBalancesFor(orgId, { assetId: LEGACY_USD_ASSET_ID }),
     db.select().from(legacyUsdBridge).where(eq(legacyUsdBridge.orgId, orgId)).orderBy(asc(legacyUsdBridge.agent)),
+    mirroredLegacyDeltas(orgId, db),
   ]);
-  return planLegacyUsdBridge({ accounts: accts, assetBalances: balances, bridges: bridges.map(bridgeRecordOf) });
+  const records = bridges.map((r) => ({ ...bridgeRecordOf(r), mirroredDeltaAtomic: (deltas.get(r.agent) ?? 0n).toString() }));
+  return planLegacyUsdBridge({ accounts: accts, assetBalances: balances, bridges: records });
 }
 
 // ---------------------------------------------------------------------------
@@ -179,19 +204,21 @@ export type LegacyBridgeResult = {
 };
 
 async function readBridgePlanInTx(tx: Tx, orgId: string) {
-  const [accts, balanceRows, bridgeRows] = await Promise.all([
+  const [accts, balanceRows, bridgeRows, deltas] = await Promise.all([
     tx.select({ agent: accounts.agent, orgId: accounts.orgId, balanceMinor: accounts.balanceMinor })
       .from(accounts).where(eq(accounts.orgId, orgId)).orderBy(asc(accounts.agent)),
     tx.select().from(assetBalances).where(and(eq(assetBalances.orgId, orgId), eq(assetBalances.assetId, LEGACY_USD_ASSET_ID))),
     tx.select().from(legacyUsdBridge).where(eq(legacyUsdBridge.orgId, orgId)).orderBy(asc(legacyUsdBridge.agent)),
+    mirroredLegacyDeltas(orgId, tx),
   ]);
   const records = bridgeRows.map(bridgeRecordOf);
+  const planRecords = records.map((r) => ({ ...r, mirroredDeltaAtomic: (deltas.get(r.agent) ?? 0n).toString() }));
   const assetRows: BridgeAssetBalance[] = balanceRows.map((b) => ({
     ownerKind: b.ownerKind, ownerId: b.ownerId, assetId: b.assetId,
     availableAtomic: String(b.availableAtomic), reservedAtomic: String(b.reservedAtomic),
     pendingAtomic: String(b.pendingAtomic), frozenAtomic: String(b.frozenAtomic),
   }));
-  return { accts, records, plan: planLegacyUsdBridge({ accounts: accts, assetBalances: assetRows, assetId: LEGACY_USD_ASSET_ID, bridges: records }) };
+  return { accts, records, plan: planLegacyUsdBridge({ accounts: accts, assetBalances: assetRows, assetId: LEGACY_USD_ASSET_ID, bridges: planRecords }) };
 }
 
 export type BridgeEntryFinding = {

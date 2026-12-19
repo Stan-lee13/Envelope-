@@ -26,7 +26,7 @@ import { newId } from "../ids";
 import { amount, isRailError, rail, railCode, railMode, railRef } from "../rails";
 import { classifyPayoutItem, payoutCameBack, payoutItemFor } from "../rails/types";
 // A balance is a claim; a provider position is money. Paying out needs the second (docs/MULTI_RAIL_ACCOUNTING.md).
-import { postPayout, postPayoutReturn, postRefund, railAccountIdentity, requireProviderLiquidity } from "../accounting";
+import { mirrorLegacyUsdLedgerEntry, postPayout, postPayoutReturn, postRefund, railAccountIdentity, requireProviderLiquidity } from "../accounting";
 import { audit } from "../services/audit";
 import { gatewayKey, HELD, lockAccount, markRefundedByPayee } from "./service";
 
@@ -128,11 +128,13 @@ export async function transfer(signed: E.SignedTransfer): Promise<TransferResult
     // it does not move it between providers.
     const sourceRail = await fundedRail(tx, live.agent, r.currency);
     await tx.update(accounts).set({ balanceMinor: after }).where(eq(accounts.agent, live.agent));
-    await tx.insert(ledger).values({ agent: live.agent, orgId: live.orgId, rail: sourceRail, currency: r.currency, kind: book ? "transfer_out" : r.kind === "withdraw" ? "withdrawal" : "payout", ref: id, deltaMinor: -r.amount, balanceAfterMinor: after, counterparty: book ? to!.label : payoutTo, memo: base.memo || base.purpose });
+    const [outRow] = await tx.insert(ledger).values({ agent: live.agent, orgId: live.orgId, rail: sourceRail, currency: r.currency, kind: book ? "transfer_out" : r.kind === "withdraw" ? "withdrawal" : "payout", ref: id, deltaMinor: -r.amount, balanceAfterMinor: after, counterparty: book ? to!.label : payoutTo, memo: base.memo || base.purpose }).returning();
+    await mirrorLegacyUsdLedgerEntry(tx, outRow!);
     if (book) {
       const dest = (await tx.query.accounts.findFirst({ where: eq(accounts.agent, to!.agent) }))!;
       await tx.update(accounts).set({ balanceMinor: dest.balanceMinor + r.amount }).where(eq(accounts.agent, dest.agent));
-      await tx.insert(ledger).values({ agent: dest.agent, orgId: dest.orgId, rail: sourceRail, currency: r.currency, kind: "transfer_in", ref: id, deltaMinor: r.amount, balanceAfterMinor: dest.balanceMinor + r.amount, counterparty: live.label, memo: base.memo || base.purpose });
+      const [inRow] = await tx.insert(ledger).values({ agent: dest.agent, orgId: dest.orgId, rail: sourceRail, currency: r.currency, kind: "transfer_in", ref: id, deltaMinor: r.amount, balanceAfterMinor: dest.balanceMinor + r.amount, counterparty: live.label, memo: base.memo || base.purpose }).returning();
+      await mirrorLegacyUsdLedgerEntry(tx, inRow!);
     }
     const [row] = await tx.insert(transfers).values({ id, railProvider: rail().id, orgId: live.orgId, ...base, status: book ? "BOOKED" : "SENDING" }).returning();
     return { row: row!, fresh: true, balance: after };
@@ -219,6 +221,7 @@ async function reverse(t: Transfer, reason: E.Violation, payoutStatus: string | 
     const [row] = await tx.insert(ledger).values({ agent: live.agent, orgId: live.orgId, rail: t.railProvider, currency: t.currency, kind: "reversal", ref: t.id, deltaMinor: t.amountMinor, balanceAfterMinor: live.balanceMinor + t.amountMinor, counterparty: t.payoutTo, memo: "the payout did not go through" }).onConflictDoNothing().returning();
     if (row) {
       await tx.update(accounts).set({ balanceMinor: live.balanceMinor + t.amountMinor }).where(eq(accounts.agent, live.agent));
+      await mirrorLegacyUsdLedgerEntry(tx, row);
       if (payoutLeft) await postPayoutReturn({ owner: (await tx.query.accounts.findFirst({ where: eq(accounts.agent, live.agent) }))!.owner, rail: t.railProvider, currency: t.currency, externalAccountId: accountId, amountMinor: t.amountMinor, ref: t.id, memo: `payout returned (${payoutStatus ?? "unknown"})` }, tx);
     }
     // A card charge that did not go through does not count against the card.
@@ -365,11 +368,13 @@ export async function charge(signed: E.SignedCharge): Promise<TransferResult & {
     const memo = `Card · ${c.label}${base.memo ? ` · ${base.memo}` : ""}`.slice(0, 200);
     const sourceRail = await fundedRail(tx, live.agent, r.currency);
     await tx.update(accounts).set({ balanceMinor: after }).where(eq(accounts.agent, live.agent));
-    await tx.insert(ledger).values({ agent: live.agent, orgId: live.orgId, rail: sourceRail, currency: r.currency, kind: book ? "transfer_out" : "payout", ref: id, deltaMinor: -amount, balanceAfterMinor: after, counterparty: book ? to.label : to.settleTo, memo });
+    const [outRow] = await tx.insert(ledger).values({ agent: live.agent, orgId: live.orgId, rail: sourceRail, currency: r.currency, kind: book ? "transfer_out" : "payout", ref: id, deltaMinor: -amount, balanceAfterMinor: after, counterparty: book ? to.label : to.settleTo, memo }).returning();
+    await mirrorLegacyUsdLedgerEntry(tx, outRow!);
     if (book) {
       const dest = (await tx.query.accounts.findFirst({ where: eq(accounts.agent, to.agent) }))!;
       await tx.update(accounts).set({ balanceMinor: dest.balanceMinor + amount }).where(eq(accounts.agent, dest.agent));
-      await tx.insert(ledger).values({ agent: dest.agent, orgId: dest.orgId, rail: sourceRail, currency: r.currency, kind: "transfer_in", ref: id, deltaMinor: amount, balanceAfterMinor: dest.balanceMinor + amount, counterparty: live.label, memo });
+      const [inRow] = await tx.insert(ledger).values({ agent: dest.agent, orgId: dest.orgId, rail: sourceRail, currency: r.currency, kind: "transfer_in", ref: id, deltaMinor: amount, balanceAfterMinor: dest.balanceMinor + amount, counterparty: live.label, memo }).returning();
+      await mirrorLegacyUsdLedgerEntry(tx, inRow!);
     }
     await tx.update(cards).set({ charges: c.charges + 1, chargedMinor: c.chargedMinor + amount, lastChargeAt: new Date(now) }).where(eq(cards.id, c.id));
     const [row] = await tx.insert(transfers).values({ id, railProvider: rail().id, orgId: live.orgId, ...base, status: book ? "BOOKED" : "SENDING" }).returning();
@@ -501,8 +506,9 @@ export async function refund(signed: E.SignedRefund): Promise<RefundResult> {
     if (s.amountMinor > live.balanceMinor) no.push({ code: "INSUFFICIENT_BALANCE", at: null, detail: `the balance is ${E.money(live.balanceMinor)}; this payment was ${E.money(s.amountMinor)}` });
     if (no.length) return { refused: no, balance: live.balanceMinor };
     const after = live.balanceMinor - s.amountMinor;
-    await tx.insert(ledger).values({ agent: live.agent, orgId: live.orgId, rail: s.railProvider, currency: s.currency, kind: "refund", ref: s.id, deltaMinor: -s.amountMinor, balanceAfterMinor: after, counterparty: s.leafLabel, memo: r.memo || "refund" });
+    const [refundRow] = await tx.insert(ledger).values({ agent: live.agent, orgId: live.orgId, rail: s.railProvider, currency: s.currency, kind: "refund", ref: s.id, deltaMinor: -s.amountMinor, balanceAfterMinor: after, counterparty: s.leafLabel, memo: r.memo || "refund" }).returning();
     await tx.update(accounts).set({ balanceMinor: after }).where(eq(accounts.agent, live.agent));
+    await mirrorLegacyUsdLedgerEntry(tx, refundRow!);
     return { refused: null, balance: after };
   });
   if (debit.refused) return { status: "DENIED", spendId: s.id, refundId: null, reasons: debit.refused, balanceMinor: debit.balance };
@@ -525,7 +531,10 @@ async function finishRefund(s: Spend, acct: Account, memo: string): Promise<Refu
         await lockAccount(tx, acct.agent);
         const live = (await tx.query.accounts.findFirst({ where: eq(accounts.agent, acct.agent) }))!;
         const [row] = await tx.insert(ledger).values({ agent: live.agent, orgId: live.orgId, rail: s.railProvider, currency: s.currency, kind: "refund_reversal", ref: s.id, deltaMinor: s.amountMinor, balanceAfterMinor: live.balanceMinor + s.amountMinor, counterparty: s.leafLabel, memo: "the rail refused the refund" }).onConflictDoNothing().returning();
-        if (row) await tx.update(accounts).set({ balanceMinor: live.balanceMinor + s.amountMinor }).where(eq(accounts.agent, live.agent));
+        if (row) {
+          await tx.update(accounts).set({ balanceMinor: live.balanceMinor + s.amountMinor }).where(eq(accounts.agent, live.agent));
+          await mirrorLegacyUsdLedgerEntry(tx, row);
+        }
         return live.balanceMinor + (row ? s.amountMinor : 0);
       });
       await note(acct, "balance.refund_refused", "FAILED", s.id, { issue: railCode(e) });

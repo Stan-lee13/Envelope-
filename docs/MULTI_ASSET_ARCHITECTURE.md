@@ -11,7 +11,7 @@ asset-specific accounts, exact arithmetic, a double-entry journal foundation and
 |---|---|
 | Canonical asset registry (`lib/assets/registry.ts`, `assets` table, 12 seeded assets) | Provider conversion (quotes, rates, slippage) |
 | Exact `bigint` atomic arithmetic with per-asset decimals (`lib/assets/amount.ts`) | Fiat or stablecoin deposits/withdrawals through a provider |
-| Per-organization chart of accounts (`ledger_accounts`) | Wiring the existing PayPal/USD flows into the new asset journal |
+| Per-organization chart of accounts (`ledger_accounts`) | Wiring the existing PayPal/USD flows into the new asset journal (internal bridged USD agent balances are mirrored; provider fee/float reconciliation remains) |
 | Per-owner, per-asset balances (`asset_balances`: available / reserved / pending / frozen) | Real conversion execution or FX valuation |
 | Immutable double-entry journal (`journal_entries`, `journal_postings`) | Agent treasury/UI changes |
 | Service API: provision, fund, transfer, reserve, release, reverse, reconcile | Blockchain transfer integration (a Concordium x402 evidence path exists elsewhere, unconnected to this ledger) |
@@ -177,6 +177,8 @@ PostgreSQL 16 with `DB_POOL_MAX=8` in `tests/asset-concurrency.postgres.test.ts`
   documented in the implementation report.
 
 **Stage 2 bridge (migration `0023`):** `legacy_usd_bridge` records one bridged legacy agent account per row. `postLegacyUsdBridge` posts the deterministic opening `legacy-usd-opening:<agent>` once under an organization lock; unique indexes and the composite FK to `journal_entries(id, org_id)` prevent a second opening. `unifiedReconciliation` counts a bridged owner from the asset journal only and an unbridged legacy owner from legacy only, and reports `naiveBothBooksAtomic` only as the wrong sum that double counting would produce. See `docs/TRANSACTION_IDENTITY.md`.
+
+**Stage 3 mirrors:** new legacy USD agent balance movements for bridged accounts post a balanced `fiat:USD` journal entry in the same transaction under `legacy-usd-mirror:<legacy ledger row id>`; unbridged accounts are lifted once by the bridge. Post-bridge asset-only activity is allowed. See `docs/TRANSACTION_IDENTITY.md`.
 
 ## 9. Next milestone (Phase 2)
 

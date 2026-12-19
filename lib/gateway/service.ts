@@ -32,6 +32,7 @@ import { attributePayoutItem } from "./payout-item";
 // Where money actually arrived, per provider and currency (docs/MULTI_RAIL_ACCOUNTING.md).
 import { ensureRailAccount, postCapture, postCaptureSettled, postPayout, postPayoutReturn, postRefund, railAccountIdentity, requireProviderLiquidity } from "../accounting";
 import { assertTreasuryPolicy } from "../accounting/policy";
+import { mirrorLegacyUsdLedgerEntry } from "../accounting/legacy-mirror";
 // Receipts are provider-neutral from v2 on; v1 verification is kept for ever (lib/gateway/receipts.ts).
 import { RECEIPT_V1, RECEIPT_VERSIONS, RECEIPT_V2, paymentReceiptV2, settlementStateOf, verifyReceiptSignature } from "./receipts";
 import { openJwk, sealJwk } from "../keystore";
@@ -739,6 +740,7 @@ async function settleOnce(spendId: string, lease: SettlementLease): Promise<Spen
       await tx.update(accounts).set({ balanceMinor: after }).where(eq(accounts.agent, a.agent));
       // The claim keeps its provenance: this balance was funded by the rail that captured the money.
       const [row] = await tx.insert(ledger).values({ agent: a.agent, orgId: a.orgId, rail: s.railProvider, currency: s.currency, kind: "income", ref: s.id, deltaMinor: s.amountMinor, balanceAfterMinor: after, counterparty: s.leafLabel, memo: s.memo || s.purpose }).returning();
+      await mirrorLegacyUsdLedgerEntry(tx, row!);
       return row!;
     });
     if (s.payoutStatus !== HELD) { await db.update(spends).set({ payoutStatus: HELD }).where(eq(spends.id, s.id)); s = { ...s, payoutStatus: HELD }; }
