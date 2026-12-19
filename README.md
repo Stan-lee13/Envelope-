@@ -59,7 +59,7 @@ Every row below is taken from the two longer tables further down ("What PayPal d
 | The SDK's example program | Ran: [`sdk-run.md`](docs/evidence/sdk-run.md) | 19 tests |
 | A language model driving the agents | Ran: [`model-run.md`](docs/evidence/model-run.md), [`card-run.md`](docs/evidence/card-run.md) | |
 | The auditor: PayPal's Agent Toolkit, cut down to its five read tools | Ran, by the fixed procedure: all 28 listed records found again through the toolkit with the same amounts; a refund the toolkit was asked to make was stopped with nothing sent: [`auditor.json`](docs/evidence/auditor.json) | Finding a dispute and having the sweep answer it; a memo that gives the auditor orders. A real model (Claude Haiku, through the local Claude Code bridge) also ran the audit on the sandbox: [`auditor-model.json`](docs/evidence/auditor-model.json) |
-| 171 scripted attacks, 447 automated tests | | All of them: [`attack-suite.json`](docs/evidence/attack-suite.json) |
+| 171 scripted attacks, 800+ automated tests | | All of them: [`attack-suite.json`](docs/evidence/attack-suite.json) |
 
 ## What an agent gets
 
