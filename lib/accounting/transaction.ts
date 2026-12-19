@@ -48,8 +48,8 @@ function receiptMeta(r: unknown): { version: string | null; gateway: string | nu
 
 export function paymentTransactionIdentity(a: { root: Pick<Root, "id" | "orgId">; spend: Pick<Spend,
   "id" | "orgId" | "leafId" | "chainIds" | "railProvider" | "captureId" | "payoutBatchId" | "payoutItemId" | "payoutTransactionId" | "refundId" | "receipt"
-> }): TransactionIdentity {
-  const { root, spend } = a;
+>; journalEntryIds?: number[] }): TransactionIdentity {
+  const { root, spend, journalEntryIds } = a;
   const externalRefs: TransactionProviderRef[] = [];
   if (spend.captureId) externalRefs.push({ kind: "capture", id: spend.captureId });
   if (spend.payoutBatchId) externalRefs.push({ kind: "payout", id: spend.payoutBatchId });
@@ -64,8 +64,8 @@ export function paymentTransactionIdentity(a: { root: Pick<Root, "id" | "orgId">
     authority: { rootId: root.id, spendId: spend.id, chainIds: [...spend.chainIds], authorizedBy: null },
     owner: { kind: "agent", id: spend.leafId },
     provider: { rail: spend.railProvider, externalRefs },
-    // PayPal payments do not post to the multi-asset journal yet; an empty list states that plainly.
-    accounting: { journalEntryIds: [] },
+    // Mirrored legacy USD rows name their asset-journal entry; an unbridged or non-USD payment has none.
+    accounting: { journalEntryIds: journalEntryIds ?? [] },
     receipt: receiptMeta(spend.receipt),
     proofPath: `/api/proof/${encodeURIComponent(root.id)}/${encodeURIComponent(spend.id)}`,
   };

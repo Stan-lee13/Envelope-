@@ -18,6 +18,7 @@ d("legacy USD live-flow mirroring (real PostgreSQL, simulated PayPal)", async ()
   const G = await import("../lib/gateway/service");
   const B = await import("../lib/gateway/bank");
   const K = await import("../lib/gateway/books");
+  const P = await import("../lib/gateway/proof");
   const { resetSimMemory } = await import("../lib/sim/store");
   const { newId } = await import("../lib/ids");
 
@@ -43,6 +44,44 @@ d("legacy USD live-flow mirroring (real PostgreSQL, simulated PayPal)", async ()
     });
     await getDb().update(schema.accounts).set({ balanceMinor: amountMinor }).where(eq(schema.accounts.agent, agent));
   }
+
+  /** A held account for a writer agent in an organization, funded through live simulated PayPal captures. */
+  async function world() {
+    const o = await org();
+    const [ada, ops, bea, wr, lo, lx] = await Promise.all([1, 2, 3, 4, 5, 6].map(() => E.generateKeyPair()));
+    await G.openAccount(await E.signAccount(wr!, bea!, { label: "writer-agent", ownerName: "Bea", settleTo: "bea@example.com", mode: "hold" }), o);
+    const payee = E.accountPayee(wr!.publicKey);
+    const chain = await E.seal(ada!, { publicKey: ops!.publicKey, label: "ops-agent" }, { currency: "USD", limit: 50000, perPayment: 25000, payees: [payee], purposes: ["writing"], notAfter: EXP, splits: 0 });
+    const root = await G.registerRoot({ chain, principalName: "Ada", title: "Mirror budget", orgId: o });
+    const earn = async (amountMinor: number) => {
+      const r = await G.spend(await E.signSpend(chain, ops!, { amount: amountMinor, payee, purpose: "writing", memo: "mirror test" }));
+      expect(r.status).toBe("PAID");
+      return r.spend!.id;
+    };
+    return { o, rootId: root.id, ada: ada!, ops: ops!, bea: bea!, wr: wr!, lo: lo!, lx: lx!, payee, chain, earn };
+  }
+
+  const mirrorEntry = (orgId: string, ledgerId: number) => getDb().query.journalEntries.findFirst({
+    where: and(eq(schema.journalEntries.orgId, orgId), eq(schema.journalEntries.ref, A.legacyMirrorRef(ledgerId))),
+  });
+
+  const ledgerRow = (agent: string, kind: string, ref: string) => getDb().query.ledger.findFirst({
+    where: and(eq(schema.ledger.agent, agent), sql`${schema.ledger.kind} = ${kind}`, eq(schema.ledger.ref, ref)),
+  });
+
+  async function expectBalanced(entryId: number | undefined) {
+    expect(entryId).toBeTruthy();
+    const lines = await getDb().select().from(schema.journalPostings).where(eq(schema.journalPostings.entryId, entryId!));
+    expect(lines.length).toBeGreaterThanOrEqual(1);
+    const sums = new Map<string, bigint>();
+    for (const l of lines) sums.set(l.assetId, (sums.get(l.assetId) ?? 0n) + BigInt(String(l.atomic)));
+    for (const [assetId, sum] of sums) expect(sum, assetId).toBe(0n);
+  }
+
+  const assetAvailable = async (orgId: string, agent: string) =>
+    (await A.assetBalanceOf({ orgId, ownerKind: "agent", ownerId: agent, assetId: "fiat:USD" }))?.availableAtomic ?? "0";
+  const legacyBalance = async (agent: string) =>
+    (await getDb().query.accounts.findFirst({ where: eq(schema.accounts.agent, agent) }))?.balanceMinor ?? 0;
 
   it("mirrors a live held-account capture and an internal transfer for a bridged agent, and does not mirror an unbridged receiver", async () => {
     const o = await org();
@@ -119,6 +158,180 @@ d("legacy USD live-flow mirroring (real PostgreSQL, simulated PayPal)", async ()
     expect(third.posted).toEqual([]);
     expect(await getDb().query.journalEntries.findFirst({ where: and(eq(schema.journalEntries.orgId, o), eq(schema.journalEntries.ref, A.legacyMirrorRef(incomeLedger!.id))) }))
       .toEqual(incomeMirror);
+  });
+
+  it("mirrors a payout and a refused-payout reversal once, keeps each entry balanced and the bridge valid", async () => {
+    const w = await world();
+    await w.earn(5000);
+    const bridged = await A.postLegacyUsdBridge({ orgId: w.o, actor: "operator-1" });
+    expect(bridged.posted).toEqual([expect.objectContaining({ agent: w.wr.publicKey, legacyAtomic: "5000" })]);
+    const proofSpend = await w.earn(500);
+
+    // Payout (withdrawal) out of the bridged balance: one legacy debit and one balanced mirrored journal entry.
+    const payoutSigned = await E.signTransfer(w.wr, { kind: "withdraw", amount: 1000 });
+    const payout = await B.transfer(payoutSigned);
+    expect(payout).toMatchObject({ status: "PAID", balanceMinor: 4500 });
+    const payoutLedger = await ledgerRow(w.wr.publicKey, "withdrawal", payout.transfer!.id);
+    expect(payoutLedger?.deltaMinor).toBe(-1000);
+    const payoutMirror = await mirrorEntry(w.o, payoutLedger!.id);
+    expect(payoutMirror).toMatchObject({ kind: "payout", metadata: expect.objectContaining({ mirror: "legacy-usd-mirror-v1", agent: w.wr.publicKey, legacyKind: "withdrawal", deltaMinor: -1000 }) });
+    await expectBalanced(payoutMirror!.id);
+    expect(await legacyBalance(w.wr.publicKey)).toBe(4500);
+    expect(await assetAvailable(w.o, w.wr.publicKey)).toBe("4500");
+
+    // Repeating the same signed payout changes nothing: one ledger row, one mirror entry.
+    const payoutAgain = await B.transfer(payoutSigned);
+    expect(payoutAgain).toMatchObject({ status: "PAID", duplicate: true, balanceMinor: 4500 });
+    expect((await getDb().select().from(schema.ledger).where(and(eq(schema.ledger.agent, w.wr.publicKey), eq(schema.ledger.kind, "withdrawal"), eq(schema.ledger.ref, payout.transfer!.id))))).toHaveLength(1);
+    expect((await getDb().select().from(schema.journalEntries).where(and(eq(schema.journalEntries.orgId, w.o), eq(schema.journalEntries.ref, A.legacyMirrorRef(payoutLedger!.id)))))).toHaveLength(1);
+    expect(await assetAvailable(w.o, w.wr.publicKey)).toBe("4500");
+
+    // A payout the rail refuses is debited and then reversed: both rows are mirrored, the balance is restored.
+    const refusedSigned = await E.signTransfer(w.wr, { amount: 700, payee: "refused@example.com", purpose: "writing" });
+    const refused = await B.transfer(refusedSigned);
+    expect(refused.status).toBe("FAILED");
+    expect(refused.reasons.map((r) => r.code)).toEqual(["PAYPAL_PAYOUT_FAILED"]);
+    expect(refused.balanceMinor).toBe(4500);
+    const outLedger = await ledgerRow(w.wr.publicKey, "payout", refused.transfer!.id);
+    const revLedger = await ledgerRow(w.wr.publicKey, "reversal", refused.transfer!.id);
+    expect(outLedger?.deltaMinor).toBe(-700);
+    expect(revLedger?.deltaMinor).toBe(700);
+    const outMirror = await mirrorEntry(w.o, outLedger!.id);
+    const revMirror = await mirrorEntry(w.o, revLedger!.id);
+    expect(outMirror).toMatchObject({ kind: "payout", metadata: expect.objectContaining({ legacyKind: "payout", deltaMinor: -700 }) });
+    expect(revMirror).toMatchObject({ kind: "funding", metadata: expect.objectContaining({ legacyKind: "reversal", deltaMinor: 700 }) });
+    await expectBalanced(outMirror!.id);
+    await expectBalanced(revMirror!.id);
+    expect(await legacyBalance(w.wr.publicKey)).toBe(4500);
+    expect(await assetAvailable(w.o, w.wr.publicKey)).toBe("4500");
+
+    // Repeating the refused request creates no new ledger row and no new mirror entry.
+    const refusedAgain = await B.transfer(refusedSigned);
+    expect(refusedAgain.status).toBe("FAILED");
+    expect(refusedAgain.balanceMinor).toBe(4500);
+    expect(await getDb().select().from(schema.ledger).where(and(eq(schema.ledger.agent, w.wr.publicKey), eq(schema.ledger.kind, "reversal"), eq(schema.ledger.ref, refused.transfer!.id)))).toHaveLength(1);
+    expect(await getDb().select().from(schema.journalEntries).where(and(eq(schema.journalEntries.orgId, w.o), eq(schema.journalEntries.ref, A.legacyMirrorRef(revLedger!.id))))).toHaveLength(1);
+
+    const preview = await A.previewLegacyUsdBridge(w.o);
+    expect(preview.rows[0]).toMatchObject({ status: "bridged", legacyAtomic: "4500", assetAtomic: "4500" });
+    const rec = await A.unifiedReconciliation(w.o);
+    expect(rec.doubleCount).toMatchObject({ bridgedAgents: [w.wr.publicKey], bridgedCountedAtomic: "4500", authoritativeUsdAtomic: "4500", doubleCounted: false });
+    expect(rec.findings.map((f) => f.code)).not.toContain("legacy_bridged_balance_changed");
+    expect((await A.reconcileAssetJournal(w.o)).ok).toBe(true);
+
+    // The proof graph shows the mirrored journal entry and its balance check to the owning organization, and
+    // names the entry in the payment's transaction identity. The public projection hides both.
+    const scope = { orgId: w.o, userId: "user-1", role: "owner" as const };
+    const proofLedger = await ledgerRow(w.wr.publicKey, "income", proofSpend);
+    const proofMirror = await mirrorEntry(w.o, proofLedger!.id);
+    await expectBalanced(proofMirror!.id);
+    const focused = await P.proof(w.rootId, proofSpend, { scope });
+    const journalNode = focused?.nodes.find((n) => n.kind === "journal");
+    expect(journalNode).toMatchObject({ state: "BALANCED" });
+    expect(journalNode?.checks.length).toBeGreaterThan(0);
+    expect(focused?.transaction?.accounting.journalEntryIds).toContain(proofMirror!.id);
+    const publicProof = await P.proof(w.rootId, proofSpend, {});
+    expect(publicProof?.publicView).toBe(true);
+    expect(publicProof?.nodes.some((n) => n.kind === "journal")).toBe(false);
+    expect(publicProof?.transaction?.accounting.journalEntryIds).toEqual([]);
+  });
+
+  it("mirrors a card charge once, keeps the entry balanced and does not double-charge or double-mirror", async () => {
+    const w = await world();
+    await w.earn(5000);
+    await A.postLegacyUsdBridge({ orgId: w.o, actor: "operator-1" });
+    await G.openAccount(await E.signAccount(w.lx, w.lo, { label: "Lexica Pro", ownerName: "Lexica Ltd", settleTo: "billing@lexica.example" }), w.o);
+    const merchant = E.accountPayee(w.lx.publicKey);
+    const card = await B.issueCard(await E.signCard(w.wr, { merchant, label: "Lexica Pro", perCharge: 900, maxCharges: 2, life: 3600 }));
+    const chargeSigned = await E.signCharge(w.lx, { card: card.id, amount: 900, memo: "November" });
+    const charged = await B.charge(chargeSigned);
+    expect(charged.status).toBe("PAID");
+    expect(charged.balanceMinor).toBe(4100);
+    const chargeLedger = await ledgerRow(w.wr.publicKey, "payout", charged.transfer!.id);
+    expect(chargeLedger?.deltaMinor).toBe(-900);
+    const chargeMirror = await mirrorEntry(w.o, chargeLedger!.id);
+    expect(chargeMirror).toMatchObject({ metadata: expect.objectContaining({ mirror: "legacy-usd-mirror-v1", agent: w.wr.publicKey, legacyKind: "payout", deltaMinor: -900 }) });
+    await expectBalanced(chargeMirror!.id);
+    expect(await legacyBalance(w.wr.publicKey)).toBe(4100);
+    expect(await assetAvailable(w.o, w.wr.publicKey)).toBe("4100");
+
+    // Same signed charge again: no second debit, no second ledger row, no second mirror entry.
+    const again = await B.charge(chargeSigned);
+    expect(again).toMatchObject({ duplicate: true, balanceMinor: 4100 });
+    expect(await getDb().select().from(schema.ledger).where(and(eq(schema.ledger.agent, w.wr.publicKey), eq(schema.ledger.ref, charged.transfer!.id)))).toHaveLength(1);
+    expect(await getDb().select().from(schema.journalEntries).where(and(eq(schema.journalEntries.orgId, w.o), eq(schema.journalEntries.ref, A.legacyMirrorRef(chargeLedger!.id))))).toHaveLength(1);
+    expect(await legacyBalance(w.wr.publicKey)).toBe(4100);
+    expect(await assetAvailable(w.o, w.wr.publicKey)).toBe("4100");
+    expect((await A.previewLegacyUsdBridge(w.o)).rows.find((r) => r.agent === w.wr.publicKey)).toMatchObject({ status: "bridged", legacyAtomic: "4100", assetAtomic: "4100" });
+    expect((await A.reconcileAssetJournal(w.o)).ok).toBe(true);
+  });
+
+  it("mirrors a refund and a refused-refund reversal once, restores the balance and keeps every entry balanced", async () => {
+    const w = await world();
+    const firstSpend = await w.earn(5000);
+    const secondSpend = await w.earn(1500);
+    await A.postLegacyUsdBridge({ orgId: w.o, actor: "operator-1" });
+    expect(await legacyBalance(w.wr.publicKey)).toBe(6500);
+    expect(await assetAvailable(w.o, w.wr.publicKey)).toBe("6500");
+
+    // Successful refund: legacy debit and mirrored journal debit, once.
+    const refundSigned = await E.signRefund(w.wr, firstSpend, "refund one");
+    const refunded = await B.refund(refundSigned);
+    expect(refunded).toMatchObject({ status: "REFUNDED", balanceMinor: 1500 });
+    const refundLedger = await ledgerRow(w.wr.publicKey, "refund", firstSpend);
+    expect(refundLedger?.deltaMinor).toBe(-5000);
+    const refundMirror = await mirrorEntry(w.o, refundLedger!.id);
+    expect(refundMirror).toMatchObject({ kind: "payout", metadata: expect.objectContaining({ mirror: "legacy-usd-mirror-v1", agent: w.wr.publicKey, legacyKind: "refund", legacyRef: firstSpend, deltaMinor: -5000 }) });
+    await expectBalanced(refundMirror!.id);
+    expect(await legacyBalance(w.wr.publicKey)).toBe(1500);
+    expect(await assetAvailable(w.o, w.wr.publicKey)).toBe("1500");
+
+    // Repeating the same refund changes nothing: one refund ledger row, one mirror entry.
+    const refundAgain = await B.refund(refundSigned);
+    expect(refundAgain).toMatchObject({ status: "REFUNDED", balanceMinor: 1500 });
+    expect(await getDb().select().from(schema.ledger).where(and(eq(schema.ledger.agent, w.wr.publicKey), eq(schema.ledger.kind, "refund"), eq(schema.ledger.ref, firstSpend)))).toHaveLength(1);
+    expect(await getDb().select().from(schema.journalEntries).where(and(eq(schema.journalEntries.orgId, w.o), eq(schema.journalEntries.ref, A.legacyMirrorRef(refundLedger!.id))))).toHaveLength(1);
+    expect(await assetAvailable(w.o, w.wr.publicKey)).toBe("1500");
+
+    // PayPal refuses the second refund: the debit is mirrored and then the reversal credit is mirrored, so the
+    // balance is restored to 1500 and the journal still agrees with the legacy balance.
+    const sim = await import("../lib/paypal/emulator");
+    await sim.simRefuseRefunds(true);
+    try {
+      const refusedSigned = await E.signRefund(w.wr, secondSpend, "refund two");
+      const refused = await B.refund(refusedSigned);
+      expect(refused).toMatchObject({ status: "FAILED", balanceMinor: 1500 });
+      expect(refused.reasons[0]!.code).toBe("PAYPAL_REFUND_FAILED");
+      const debitLedger = await ledgerRow(w.wr.publicKey, "refund", secondSpend);
+      const revLedger = await ledgerRow(w.wr.publicKey, "refund_reversal", secondSpend);
+      expect(debitLedger?.deltaMinor).toBe(-1500);
+      expect(revLedger?.deltaMinor).toBe(1500);
+      const debitMirror = await mirrorEntry(w.o, debitLedger!.id);
+      const revMirror = await mirrorEntry(w.o, revLedger!.id);
+      expect(debitMirror).toMatchObject({ kind: "payout", metadata: expect.objectContaining({ legacyKind: "refund", legacyRef: secondSpend, deltaMinor: -1500 }) });
+      expect(revMirror).toMatchObject({ kind: "funding", metadata: expect.objectContaining({ legacyKind: "refund_reversal", legacyRef: secondSpend, deltaMinor: 1500 }) });
+      await expectBalanced(debitMirror!.id);
+      await expectBalanced(revMirror!.id);
+      expect(await legacyBalance(w.wr.publicKey)).toBe(1500);
+      expect(await assetAvailable(w.o, w.wr.publicKey)).toBe("1500");
+
+      // Asking again while the refund is still refused does not debit, credit or mirror a second time.
+      const retried = await B.refund(refusedSigned);
+      expect(retried.balanceMinor).toBe(1500);
+      expect(await getDb().select().from(schema.ledger).where(and(eq(schema.ledger.agent, w.wr.publicKey), eq(schema.ledger.kind, "refund"), eq(schema.ledger.ref, secondSpend)))).toHaveLength(1);
+      expect(await getDb().select().from(schema.ledger).where(and(eq(schema.ledger.agent, w.wr.publicKey), eq(schema.ledger.kind, "refund_reversal"), eq(schema.ledger.ref, secondSpend)))).toHaveLength(1);
+      expect(await getDb().select().from(schema.journalEntries).where(and(eq(schema.journalEntries.orgId, w.o), eq(schema.journalEntries.ref, A.legacyMirrorRef(revLedger!.id))))).toHaveLength(1);
+      expect(await assetAvailable(w.o, w.wr.publicKey)).toBe("1500");
+    } finally {
+      await sim.simRefuseRefunds(false);
+    }
+
+    const preview = await A.previewLegacyUsdBridge(w.o);
+    expect(preview.rows.find((r) => r.agent === w.wr.publicKey)).toMatchObject({ status: "bridged", legacyAtomic: "1500", assetAtomic: "1500" });
+    const rec = await A.unifiedReconciliation(w.o);
+    expect(rec.doubleCount).toMatchObject({ bridgedAgents: [w.wr.publicKey], bridgedCountedAtomic: "1500", authoritativeUsdAtomic: "1500", doubleCounted: false });
+    expect(rec.findings.map((f) => f.code)).not.toContain("legacy_bridged_balance_changed");
+    expect((await A.reconcileAssetJournal(w.o)).ok).toBe(true);
   });
 
   it("refuses a legacy change that has no journal mirror and does not post a second opening", async () => {

@@ -13,10 +13,11 @@
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import { getDb } from "../db";
 import { visibleTo, type TenantScope } from "../db/tenant-context";
-import { accounts, blocks, cards, ledger, roots, spends, transfers, type Spend } from "../db/schema";
+import { accounts, blocks, cards, journalEntries, journalPostings, ledger, roots, spends, transfers, type Spend } from "../db/schema";
 import * as E from "../envelope/core";
 import { rail, railMode, railRef } from "../rails";
 import { paymentTransactionIdentity, publicTransactionIdentity } from "../accounting/transaction";
+import { legacyMirrorRef } from "../accounting/legacy-mirror";
 import { PROMISE_NOTE_VERSION, gatewayKey, maskEmail } from "./service";
 
 export type Check =
@@ -36,7 +37,7 @@ export type Check =
 export type Tone = "ink" | "blue" | "green" | "red" | "amber" | "grey";
 export type ProofNode = {
   id: string; row: number;
-  kind: "owner" | "hold" | "envelope" | "refused" | "request" | "commitment" | "acceptance" | "capture" | "payout" | "credit" | "receipt" | "account" | "transfer" | "card" | "charge";
+  kind: "owner" | "hold" | "envelope" | "refused" | "request" | "commitment" | "acceptance" | "capture" | "payout" | "credit" | "receipt" | "account" | "transfer" | "card" | "charge" | "journal";
   title: string; subtitle: string; tone: Tone; state: string | null;
   amountMinor: number | null; at: string | null;
   signer: { label: string; key: string } | null;
@@ -56,7 +57,7 @@ const list = (x: string[] | null | undefined, none: string) => (x && x.length ? 
 
 const maskText = (s: string) => s.replace(/([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*(@[A-Za-z0-9.-]+)/g, "$1•••$2");
 const PRIVATE_FACT_LABELS = new Set(["The agent's stated reason", "Note", "For"]);
-const PRIVATE_NODE_KINDS = new Set<ProofNode["kind"]>(["refused", "card", "charge", "account", "transfer"]);
+const PRIVATE_NODE_KINDS = new Set<ProofNode["kind"]>(["refused", "card", "charge", "account", "transfer", "journal"]);
 
 /**
  * Build the proof graph for an envelope or one payment.
@@ -340,6 +341,54 @@ export async function proof(rootId: string, onlySpend?: string, opts: { scope?: 
     }
   }
 
+  // ---- mirrored asset-journal entries for bridged held accounts, shown only to the owning organization
+  const mirrorIdsFor = new Map<string, number[]>();
+  if (root.orgId && live.length) {
+    const rows = await db.select().from(ledger)
+      .where(and(eq(ledger.orgId, root.orgId), inArray(ledger.ref, live.map((s) => s.id)))).orderBy(asc(ledger.id));
+    if (rows.length) {
+      const entries = await db.select().from(journalEntries)
+        .where(and(eq(journalEntries.orgId, root.orgId), inArray(journalEntries.ref, rows.map((r) => legacyMirrorRef(r.id)))));
+      const byRef = new Map(entries.map((e) => [e.ref, e]));
+      const lines = entries.length
+        ? await db.select().from(journalPostings).where(inArray(journalPostings.entryId, entries.map((e) => e.id)))
+        : [];
+      const shown = new Set(nodes.map((n) => n.id));
+      for (const l of rows) {
+        const entry = byRef.get(legacyMirrorRef(l.id));
+        if (!entry) continue;
+        const ps = lines.filter((p) => p.entryId === entry.id);
+        const sums = new Map<string, bigint>();
+        for (const p of ps) sums.set(p.assetId, (sums.get(p.assetId) ?? 0n) + BigInt(String(p.atomic)));
+        const balanced = ps.length > 0 && [...sums.values()].every((v) => v === 0n);
+        const meta = entry.metadata as { legacyKind?: unknown; deltaMinor?: unknown; rail?: unknown };
+        const delta = typeof meta.deltaMinor === "number" ? meta.deltaMinor : l.deltaMinor;
+        const id = `journal:${entry.id}`;
+        if (!shown.has(id)) {
+          shown.add(id);
+          node({
+            id, row: base + 8, kind: "journal", column: l.ref, amountMinor: Math.abs(delta), at: when(entry.createdAt),
+            tone: balanced ? "blue" : "red", state: balanced ? "BALANCED" : "UNBALANCED",
+            title: `Asset journal entry #${entry.id}`, subtitle: `mirrors legacy ledger #${l.id} (${String(meta.legacyKind ?? l.kind)})`,
+            facts: [
+              ["Entry", `#${entry.id} (${entry.kind})`], ["Reference", entry.ref],
+              ["Legacy row", `#${l.id}, ${l.kind}, delta ${delta}`], ["Rail clearing", String(meta.rail ?? l.rail ?? "")],
+              ["Balanced", balanced ? "yes: every asset's debits equal its credits" : "NO: the postings do not balance"],
+              ["Balance after", usd(l.balanceAfterMinor)],
+            ],
+            checks: [{ kind: "record", label: "Posted in the same database transaction as the legacy row; the posting balance can be recomputed from the lines" }],
+          });
+        }
+        const s = live.find((x) => x.id === l.ref);
+        const from = s && shown.has(`out:${s.id}`) ? `out:${s.id}` : s && shown.has(`cap:${s.id}`) ? `cap:${s.id}` : `req:${l.ref}`;
+        if (shown.has(from)) edges.push({ from, to: id, label: `mirrored as ledger #${l.id}` });
+        const arr = mirrorIdsFor.get(l.ref) ?? [];
+        if (!arr.includes(entry.id)) arr.push(entry.id);
+        mirrorIdsFor.set(l.ref, arr);
+      }
+    }
+  }
+
   const rowLabels: ProofRow[] = [
     { row: 0, label: "A person, and PayPal", hint: "one signature and one hold stand behind everything below" },
     ...Array.from({ length: maxDepth + 1 }, (_, i) => ({ row: 1 + i, label: i === 0 ? "Authority" : `Delegated, level ${i}`, hint: i === 0 ? "the envelope the owner sealed" : "split off by the agent above; it could only be narrower" })),
@@ -351,6 +400,7 @@ export async function proof(rootId: string, onlySpend?: string, opts: { scope?: 
     { row: base + 5, label: "The payee's account", hint: "an agent that was paid and kept the money" },
     { row: base + 6, label: "Its cards", hint: "permissions it signed for one merchant each" },
     { row: base + 7, label: "What it paid next", hint: "out of its balance, on its own signature or a merchant's" },
+    { row: base + 8, label: "Asset journal", hint: "the mirrored double-entry record of a bridged legacy balance movement" },
   ].filter((r) => nodes.some((n) => n.row === r.row));
 
   const publicView = !opts.scope || !visibleTo(opts.scope, root.orgId);
@@ -373,7 +423,7 @@ export async function proof(rootId: string, onlySpend?: string, opts: { scope?: 
     outEdges = edges.filter((e) => kept.has(e.from) && kept.has(e.to));
   }
 
-  const tx = focus ? paymentTransactionIdentity({ root, spend: focus }) : null;
+  const tx = focus ? paymentTransactionIdentity({ root, spend: focus, journalEntryIds: mirrorIdsFor.get(focus.id) }) : null;
 
   return {
     root: {

@@ -100,9 +100,16 @@ mirrored deltas for the agent. An asset-only change (conversion, asset transfer)
 change without a matching mirror stays `bridged_changed` and is refused. `unifiedReconciliation` still counts a
 bridged owner from the asset journal only, so mirrored flows are never counted twice.
 
-**Tests:** `tests/legacy-mirror.postgres.test.ts` runs a simulated PayPal capture into a bridged held account,
-a book transfer to an unbridged agent, then the remaining bridge opening, and proves one count per owner, no
-double count and idempotent mirror entries. `tests/conversion-authority.postgres.test.ts` runs the bridge →
+For a focused payment, the owning organization's proof graph also shows each mirror entry as an
+`Asset journal` node with its reference, legacy row, clearing rail and a recomputed debit/credit balance
+check. The payment's `transaction.accounting.journalEntryIds` names those entries. The public projection
+hides the journal nodes and strips the accounting ids, because mirrored rows expose payee balances.
+
+**Tests:** `tests/legacy-mirror.postgres.test.ts` covers a simulated PayPal capture, book transfer, payout
+and refused-payout reversal, card charge, refund and refused-refund reversal for bridged accounts. Each
+case proves the journal entry balances, the mirror is idempotent, legacy and asset balances agree, the
+bridge stays valid and the objective count does not double count. It also checks the organization proof
+graph shows the mirror entry as balanced while the public projection hides it. `tests/conversion-authority.postgres.test.ts` runs the bridge →
 signed-agent conversion loop. `tests/migrations-0023-0024.postgres.test.ts` checks the new schema constraints and
 RLS. All three require `TEST_DATABASE_URL` (real PostgreSQL).
 
@@ -111,7 +118,8 @@ RLS. All three require `TEST_DATABASE_URL` (real PostgreSQL).
 1. **Asset-aware authority** is implemented for conversions (`lib/conversion/authority.ts`): signed chain,
    attenuation, intent, per-block aggregate budget under an authority lock, and `POST /api/conversions/agent`.
 2. **Live PayPal flows in the asset journal** now cover internal USD agent balance movements for bridged
-   accounts. Remaining: reconcile provider-position fee/float accounts with asset-journal provider accounts,
-   mirror non-USD legacy flows (no mapping exists yet), and wire live provider flows into proof/receipt graphs.
+   accounts, and mirrored entries are wired into the organization's payment proof graph. Remaining: reconcile
+   provider-position fee/float accounts with asset-journal provider accounts, mirror non-USD legacy flows
+   (no mapping exists yet), and add a public signed-only conversion receipt proof.
 3. **Fees and float:** fee exposure is visible in the position and reconciliation, but no fee rate is inferred;
    fee recovery or a provider-specific reserve needs real provider data.

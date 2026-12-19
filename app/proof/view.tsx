@@ -24,6 +24,7 @@ const TONE: Record<Tone, { bar: string; text: string }> = {
 const KIND: Record<ProofNode["kind"], string> = {
   owner: "Person", hold: "PayPal", envelope: "Envelope", refused: "Refused", request: "Payment request", commitment: "Commitment", acceptance: "Acceptance",
   capture: "PayPal", payout: "PayPal", credit: "Ledger", receipt: "Receipt", account: "Account", transfer: "Transfer", card: "Card", charge: "Card charge",
+  journal: "Asset journal",
 };
 const MARK: Record<Verdict, { sign: string; text: string; cls: string }> = {
   checked: { sign: "✓", text: "signature checked here", cls: "text-green" },
