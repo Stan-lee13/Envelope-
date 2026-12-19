@@ -320,6 +320,12 @@ export async function reverseAuthority(paymentId: string, reason?: string) {
       eq(concordiumPayments.status, "FINALIZED"),
     )).returning();
     if (!changed) return null;
+    // Restore the budget block: a finalized payment moved reserved -> spent; reversing moves spent back.
+    const chainIds = payment.chainIds ?? [];
+    const amountMinor = payment.amountMinor;
+    if (chainIds.length) {
+      await tx.update(blocks).set({ spentMinor: sql`${blocks.spentMinor} - ${amountMinor}` }).where(and(inArray(blocks.id, chainIds), eq(blocks.rootId, changed.rootId!)));
+    }
     await reverseJournalEntry({ orgId: payment.orgId, entryId: payment.settlementEntryId, ref: `concordium:${payment.id}:reverse`, reason: reason ?? "Reversal of Concordium settlement" }, tx);
     return changed;
   });

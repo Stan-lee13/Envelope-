@@ -117,4 +117,48 @@ d("concordium journal posting (real Postgres)", async () => {
     expect(entries.length).toBe(3);
     expect(entries.some((e) => e.kind === "reversal")).toBe(true);
   });
+
+  it("restores spent budget on reverse", async () => {
+    const db = getDb();
+    const orgId = "org_blk_" + Math.random().toString(36).slice(2, 8);
+    await db.insert(schema.organizations).values({ id: orgId, name: "Blk org" });
+    const rootId = "root_" + Math.random().toString(36).slice(2, 8);
+    await db.insert(schema.roots).values({ id: rootId, orgId, principal: "p", principalName: "p", title: "t", currency: "USD", limitMinor: 1000 });
+    const blockId = "blk_" + Math.random().toString(36).slice(2, 8);
+    await db.insert(schema.blocks).values({ id: blockId, rootId, orgId, parentId: null, depth: 0, hash: "h", holder: "h", holderLabel: "h", caps: { limit: 1000, currency: "USD", perPayment: 1000, payees: null, purposes: null, notAfter: new Date().toISOString(), splits: 1 } as any, raw: {} as any, spentMinor: 0, reservedMinor: 0 });
+    const id = "ccp_blk_" + Math.random().toString(36).slice(2, 10);
+    await db.insert(schema.concordiumPayments).values({
+      id, direction: "buyer", orgId, rootId, network: "concordium-testnet",
+      assetId: "ccd", assetSymbol: "CCD", decimals: 6, amountAtomic: "250000", amountMinor: 25,
+      recipient: "4recipient", resource: "/r", requirements: { scheme: "exact" },
+      requirementsHash: "rh", intentHash: "ih_" + id, status: "RESERVED",
+      problems: [], agentKey: null, chainIds: [blockId],
+    });
+    await S.settleAuthority(id, [blockId], 25, { transactionHash: "0xtx", payer: "4payer", finality: "FINAL", receipt: {} });
+    const blockBefore = await db.query.blocks.findFirst({ where: eq(schema.blocks.id, blockId) });
+    expect(blockBefore!.spentMinor).toBe(25);
+    await S.reverseAuthority(id, "refund");
+    const blockAfter = await db.query.blocks.findFirst({ where: eq(schema.blocks.id, blockId) });
+    expect(blockAfter!.spentMinor).toBe(0);
+  });
+
+  it("releaseAuthority reverses a finalized payment (release flow)", async () => {
+    const db = getDb();
+    const orgId = "org_rel_" + Math.random().toString(36).slice(2, 8);
+    await db.insert(schema.organizations).values({ id: orgId, name: "Rel org" });
+    const id = "ccp_rel_" + Math.random().toString(36).slice(2, 10);
+    await db.insert(schema.concordiumPayments).values({
+      id, direction: "buyer", orgId, network: "concordium-testnet",
+      assetId: "ccd", assetSymbol: "CCD", decimals: 6, amountAtomic: "250000", amountMinor: 25,
+      recipient: "4recipient", resource: "/r", requirements: { scheme: "exact" },
+      requirementsHash: "rh", intentHash: "ih_" + id, status: "RESERVED",
+      problems: [], agentKey: null,
+    });
+    await S.settleAuthority(id, [], 25, { transactionHash: "0xtx", payer: "4payer", finality: "FINAL", receipt: {} });
+    const released = await S.releaseAuthority(id, [], 25, "FAILED", { allowInDoubt: true });
+    expect(released).not.toBeNull();
+    expect(released!.status).toBe("FAILED");
+    const entries = await db.select().from(schema.journalEntries).where(eq(schema.journalEntries.orgId, orgId));
+    expect(entries.some((e) => e.kind === "reversal")).toBe(true);
+  });
 });

@@ -281,7 +281,24 @@ export async function settlePayment(input: In, facilitator: Facilitator | null =
   const payment = await S.paymentById(input.params.id!);
   if (!payment || !visibleTo(input.scope, payment.orgId)) return { status: 404, body: { error: "No such payment." } };
   if (payment.direction !== "buyer") return { status: 409, body: { error: "This record is a merchant payment; it is settled by the resource server." } };
-  if (payment.status === "FINALIZED") return { body: { paymentId: payment.id, status: payment.status, transaction: payment.transactionHash, duplicate: true } };
+  if (payment.status === "FINALIZED") {
+    // A finalized payment whose transaction is later reported failed is reversed (journal + budget) instead of
+    // being treated as a harmless duplicate.
+    if (payment.transactionHash) {
+      const config = readConfig();
+      const facilitator_ = facilitator ?? (config.network.facilitator ? httpFacilitator(config.network.facilitator) : null);
+      if (facilitator_) {
+        const known = await facilitator_.status(payment.transactionHash);
+        if (known.status === "failed") {
+          const chainIds = payment.chainIds ?? [];
+          const amountMinor = payment.amountMinor;
+          const released = await S.releaseAuthority(payment.id, chainIds, amountMinor, "FAILED", { allowInDoubt: true });
+          return { status: 402, body: { paymentId: payment.id, status: released?.status ?? payment.status, transaction: payment.transactionHash, error: known.reason } };
+        }
+      }
+    }
+    return { body: { paymentId: payment.id, status: payment.status, transaction: payment.transactionHash, duplicate: true } };
+  }
   // An in-doubt payment with no recorded transaction hash cannot be safely re-settled; keep it blocked for recovery.
   if (payment.status === "IN_DOUBT" && !payment.transactionHash) return { status: 409, body: { error: "This payment is in doubt with no recorded transaction and is blocked for recovery.", paymentId: payment.id } };
   if (!["RESERVED", "AWAITING_SIGNATURE", "SUBMITTED", "VERIFYING", "IN_DOUBT"].includes(payment.status)) return { status: 409, body: { error: `This payment is ${payment.status} and cannot be settled again.`, paymentId: payment.id } };
