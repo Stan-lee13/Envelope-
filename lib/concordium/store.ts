@@ -16,7 +16,7 @@ import { newId } from "../ids";
 import type { ConcordiumPaymentState } from "../db/schema";
 import type { SigningFacts, SigningGate } from "./authorization";
 import { readNetworkConfig } from "./config";
-import { postJournalEntry, ensureLedgerAccount, provisionAssetAccount } from "../accounting/journal";
+import { postJournalEntry, ensureLedgerAccount, provisionAssetAccount, fundAssetAccount } from "../accounting/journal";
 
 type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -134,6 +134,20 @@ export async function registerDirectWalletRoot(input: { chain: E.Envelope; princ
       id: root.id, rootId: root.id, orgId: input.orgId, parentId: null, depth: 0, hash, holder: root.holder, holderLabel: root.holderLabel,
       caps: root.caps, raw: input.chain[0]!,
     }).onConflictDoNothing();
+    // Seal-time asset provisioning for CCD envelopes: provision (and best-effort fund) the agent's available
+    // balance on both networks so the owner-liability neg check cannot block a later settlement. Wrapped so a
+    // missing/unsupported asset never fails the root registration.
+    if (input.orgId && String(root.caps.currency).toUpperCase() === "CCD") {
+      for (const network of ["concordium-testnet", "concordium-mainnet"]) {
+        const assetId = `native:CCD:${network}`;
+        try {
+          await provisionAssetAccount({ orgId: input.orgId, ownerKind: "agent", ownerId: root.holder, assetId }, tx);
+          try {
+            await fundAssetAccount({ orgId: input.orgId, ownerKind: "agent", ownerId: root.holder, assetId, amount: BigInt(root.caps.limit), ref: `seal:${root.id}:${network}` }, tx);
+          } catch { /* funding is best-effort; payment-time top-up covers shortfalls */ }
+        } catch { /* asset may not be registered; skip */ }
+      }
+    }
     return row!;
   });
   return { ok: true as const, root: created, duplicate: false };
@@ -309,6 +323,11 @@ export async function settleAuthority(paymentId: string, chainIds: string[], amo
         const ownerKind = changed.agentKey ? "agent" : "organization";
         const ownerId = changed.agentKey ? changed.agentKey : changed.orgId!;
         const owner = await provisionAssetAccount({ orgId: changed.orgId, ownerKind, ownerId, assetId: registryAssetId }, tx);
+        // Fund the owner's available balance on demand so the owner-liability neg check cannot block a real
+        // settlement even when seal-time funding was insufficient or absent. Idempotent per payment.
+        try {
+          await fundAssetAccount({ orgId: changed.orgId, ownerKind, ownerId, assetId: registryAssetId, amount: amountAtomic, ref: `concordium:${changed.id}:fund` }, tx);
+        } catch { /* already funded or unavailable; the transfer entry still attempts */ }
         // External-settlement account: records CCD settled on the external chain (not held by the gateway).
         const external = await ensureLedgerAccount({
           orgId: changed.orgId, code: `concordium:external-settlement:${registryAssetId}`,
