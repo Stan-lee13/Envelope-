@@ -67,9 +67,13 @@ function assertOwner(kind: unknown, id: unknown): asserts kind is BalanceOwnerKi
 const nowOf = (deps?: Deps) => (deps?.now ?? (() => new Date()))();
 const lockConversion = (tx: Tx, orgId: string, id: string) =>
   tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`conversion|${orgId}|${id}`}, 0))`);
-/** Serializes aggregate-budget checks for one signed conversion authority tree. */
-const lockConversionAuthority = (tx: Tx, orgId: string, rootId: string) =>
-  tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`conversion-authority|${orgId}|${rootId}`}, 0))`);
+/** Serializes aggregate-budget checks for one signed conversion authority tree (org + principal + root id). */
+const lockConversionAuthority = (tx: Tx, orgId: string, principal: string, rootId: string) =>
+  tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`conversion-authority|${orgId}|${principal}|${rootId}`}, 0))`);
+/** States whose conversion consumes authority budget. Terminal/released states do not. */
+const AUTHORITY_BUDGET_STATES: ReadonlySet<ConversionState> = new Set([
+  "AUTHORIZED", "RESERVED", "SUBMITTED", "PENDING", "CONFIRMING", "IN_DOUBT", "REVIEW_REQUIRED", "SETTLED",
+]);
 
 function unsigned(value: string | bigint, what: string): bigint {
   try {
@@ -227,6 +231,7 @@ export type AuthorizeConversionInput = {
 type VerifiedGrant = {
   chain: ConversionAuthorityBlock[];
   rootId: string;
+  principal: string;
   leafKey: string;
   caps: ConversionAuthorityCaps;
   intent: SignedConversionIntent;
@@ -256,12 +261,12 @@ export async function authorizeConversion(input: AuthorizeConversionInput, deps?
     if (input.ref !== intentCheck.request.reference) {
       throw new ConversionError("REF_MISMATCH", "The conversion reference must equal the reference signed in the conversion intent.", 422);
     }
-    grant = { chain: input.authority.chain, rootId: chainCheck.rootId, leafKey: chainCheck.leafHolder, caps: chainCheck.caps, intent: input.authority.intent };
+    grant = { chain: input.authority.chain, rootId: chainCheck.rootId, principal: chainCheck.principal, leafKey: chainCheck.leafHolder, caps: chainCheck.caps, intent: input.authority.intent };
   }
 
   const outcome = await getDb().transaction(async (tx): Promise<{ expired: true } | { expired: false; row: ConversionRow }> => {
     await lockConversion(tx, input.orgId, count.id);
-    if (grant) await lockConversionAuthority(tx, input.orgId, grant.rootId);
+    if (grant) await lockConversionAuthority(tx, input.orgId, grant.principal, grant.rootId);
     const row = await readConversionRow(tx, input.orgId, count.id);
     assertRowProviderAllowedInProduction(row.provider, deps?.provider);
     if (row.state !== "QUOTED") {
@@ -311,14 +316,24 @@ export async function authorizeConversion(input: AuthorizeConversionInput, deps?
       if (row.slippageBps > req.maxSlippageBps) throw new ConversionError("EXCEEDS_SLIPPAGE_TOLERANCE", `Quoted slippage ${row.slippageBps} bps is above the maximum ${req.maxSlippageBps} bps signed in the conversion intent.`, 422);
 
       // Aggregate budget: spending counts against every ancestor block that carried authority for this conversion.
+      // Only conversions under the SAME root issuer key and root id share a budget; another principal in the
+      // same organization that happens to pick the same root id is a different authority tree.
       const committed = await tx.select({
         fromAssetId: conversions.fromAssetId, fromAmountAtomic: conversions.fromAmountAtomic, state: conversions.state,
         releaseEntryId: conversions.releaseEntryId, authorityBlockIds: conversions.authorityBlockIds,
+        authorityChain: conversions.authorityChain, expiresAt: conversions.expiresAt,
       }).from(conversions).where(and(eq(conversions.orgId, input.orgId), eq(conversions.authorityRootId, grant.rootId)));
       for (const block of grant.chain) {
         let used = 0n;
         for (const c of committed) {
-          if (c.state === "REJECTED" || c.state === "EXPIRED" || c.releaseEntryId !== null) continue;
+          // Budget is consumed by live or settled conversions only. Released, rejected, expired, failed without
+          // a reservation and reversed conversions do not consume it. An AUTHORIZED conversion whose quote has
+          // expired can never reserve, so it stops consuming budget at expiry (reserve would mark it EXPIRED).
+          if (!AUTHORITY_BUDGET_STATES.has(c.state) || c.releaseEntryId !== null) continue;
+          if (c.state === "AUTHORIZED" && c.expiresAt.getTime() <= now.getTime()) continue;
+          const storedRoot = Array.isArray(c.authorityChain) && c.authorityChain[0] && typeof c.authorityChain[0] === "object"
+            ? (c.authorityChain[0] as { issuer?: unknown }).issuer : null;
+          if (storedRoot !== grant.principal) continue;
           if (c.fromAssetId !== grant.caps.fromAssetId) continue;
           if (!Array.isArray(c.authorityBlockIds) || !c.authorityBlockIds.includes(block.id)) continue;
           used += BigInt(String(c.fromAmountAtomic));
@@ -444,7 +459,32 @@ export async function executeAgentConversion(input: AgentConversionInput, deps?:
     scope: { allowedFromAssets: [chainCheck.caps.fromAssetId], allowedToAssets: [...chainCheck.caps.toAssets] },
     authority: input.authority,
   }, deps);
-  await reserveConversion({ orgId, conversionId: authorized.id }, deps);
+  try {
+    await reserveConversion({ orgId, conversionId: authorized.id }, deps);
+  } catch (e) {
+    // Reservation was refused before any funds moved (for example, insufficient available balance or no
+    // provisioned account). Release the authorization immediately so it does not consume the authority budget
+    // until its quote expires. Only an AUTHORIZED row with no reserve entry is changed; a reservation that
+    // committed is never touched here.
+    const message = e instanceof Error ? e.message : String(e);
+    const now = nowOf(deps);
+    try {
+      await getDb().transaction(async (tx) => {
+        await lockConversion(tx, orgId, authorized.id);
+        const live = await readConversionRow(tx, orgId, authorized.id);
+        if (live.state !== "AUTHORIZED" || live.reserveEntryId !== null) return;
+        const [updated] = await tx.update(conversions).set({
+          state: "FAILED", failureCode: "RESERVATION_FAILED", failureMessage: `Reservation refused: ${message}`.slice(0, 500), updatedAt: now,
+        }).where(and(eq(conversions.id, live.id), eq(conversions.state, "AUTHORIZED"))).returning();
+        if (updated) {
+          await appendEvent(tx, { orgId, conversionId: live.id, eventKey: "reservation-failed", kind: "state", payload: { state: "FAILED", code: "RESERVATION_FAILED" }, note: "Reservation refused before execution; authorization released." });
+        }
+      });
+    } catch {
+      // The original reservation failure is the error the caller needs; expiry still releases budget later.
+    }
+    throw e;
+  }
   return executeConversion({ orgId, conversionId: authorized.id }, deps);
 }
 

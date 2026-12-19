@@ -122,6 +122,19 @@ describe("liquidity guard and bridge preview (pure)", () => {
     });
     expect(changed.rows.find((r) => r.agent === "agent-a")).toMatchObject({ status: "bridged_changed", bridged: true, openingEntryId: 7, needsOpening: false });
     expect(changed.rows.find((r) => r.agent === "agent-c")).toMatchObject({ status: "opening_needed", bridged: false, needsOpening: true });
+
+    // The asset-journal balance moves after the bridge (conversion, transfer, spending) while the legacy book
+    // stays frozen: the account stays bridged, and the current asset balance is reported.
+    const assetMoved = planLegacyUsdBridge({
+      accounts: [{ agent: "agent-a", balanceMinor: 1000 }, { agent: "agent-b", balanceMinor: 250 }],
+      assetBalances: [
+        { ownerKind: "agent", ownerId: "agent-a", assetId: "fiat:USD", availableAtomic: "650", reservedAtomic: "150", pendingAtomic: "0", frozenAtomic: "0" },
+        { ownerKind: "agent", ownerId: "agent-b", assetId: "fiat:USD", availableAtomic: "250", reservedAtomic: "0", pendingAtomic: "0", frozenAtomic: "0" },
+      ],
+      bridges,
+    });
+    expect(assetMoved.rows.find((r) => r.agent === "agent-a")).toMatchObject({ status: "bridged", bridged: true, openingEntryId: 7, legacyAtomic: "1000", assetAtomic: "800", deltaAtomic: "200", needsOpening: false });
+    expect(assetMoved.needsOpening).toBe(false);
   });
 
   it("classifies the reconciliation and bridge routes correctly", async () => {
@@ -321,6 +334,55 @@ d("unified reconciliation and liquidity buffer (real PostgreSQL)", async () => {
     expect(rec.ok).toBe(false);
     // The bridge row is still present, but it is no longer a valid bridge: a second opening is refused.
     await expect(A.postLegacyUsdBridge({ orgId: o, actor: "operator-1" })).rejects.toThrow(/changed since|second opening/i);
+  });
+
+  it("keeps a bridge valid after post-bridge asset activity and still fills a new unbridged account once", async () => {
+    await reset();
+    const o = await org();
+    const agent = "agent-bridge-asset-activity";
+    const principal = "principal-bridge-asset-activity";
+    await seedAccount(o, agent, principal, 1000, "sp_bridge_act");
+    await A.postCapture({ owner: principal, rail: "mock", currency: "USD", amountMinor: 1000, ref: "sp_bridge_act", externalAccountId: "EXT_ACT" });
+    const first = await A.postLegacyUsdBridge({ orgId: o, actor: "operator-1" });
+    expect(first.posted).toHaveLength(1);
+
+    // Move 300 USD out of the bridged owner's asset balance (asset-only activity: no legacy change).
+    await A.transferAsset({ orgId: o, from: { ownerKind: "agent", ownerId: agent }, to: { ownerKind: "agent", ownerId: "agent-bridge-other" }, assetId: "fiat:USD", amount: "3", ref: "asset-activity-1" });
+    const preview = await A.previewLegacyUsdBridge(o);
+    expect(preview.rows[0]).toMatchObject({ status: "bridged", bridged: true, legacyAtomic: "1000", assetAtomic: "700", deltaAtomic: "300" });
+    const rec = await A.unifiedReconciliation(o);
+    expect(rec.findings.map((f) => f.code)).toEqual([]);
+    expect(rec.ok).toBe(true);
+    // The non-legacy owner that received the 300 is another asset-journal USD owner and is counted once too:
+    // bridged 700 + other journal owner 300 = 1000. The bridged legacy balance (1000) is not added again.
+    expect(rec.doubleCount).toMatchObject({
+      bridgedAgents: [agent], legacyCountedAgents: [], bridgedCountedAtomic: "700", authoritativeUsdAtomic: "1000", doubleCounted: false,
+    });
+
+    // A second unbridged account can still be bridged; the account with asset activity is not touched.
+    const agent2 = "agent-bridge-asset-activity-2";
+    await seedAccount(o, agent2, principal, 200, "sp_bridge_act_2");
+    await A.postCapture({ owner: principal, rail: "mock", currency: "USD", amountMinor: 200, ref: "sp_bridge_act_2", externalAccountId: "EXT_ACT" });
+    const second = await A.postLegacyUsdBridge({ orgId: o, actor: "operator-2" });
+    expect(second.posted.map((p) => p.agent)).toEqual([agent2]);
+    expect((await getDb().select().from(schema.journalEntries).where(eq(schema.journalEntries.ref, `legacy-usd-opening:${agent}`)))).toHaveLength(1);
+    const final = await A.unifiedReconciliation(o);
+    expect(final.ok).toBe(true);
+    expect(final.doubleCount).toMatchObject({ bridgedAgents: [agent, agent2], bridgedCountedAtomic: "900", authoritativeUsdAtomic: "1200", doubleCounted: false });
+  });
+
+  it("never lets a negative or invalid legacy balance reduce the authoritative USD liability", async () => {
+    await reset();
+    const o = await org();
+    await seedAccount(o, "agent-valid", "principal-invalid", 400, "sp_invalid_1");
+    await seedAccount(o, "agent-negative", "principal-invalid", -150, "sp_invalid_2");
+    const rec = await A.unifiedReconciliation(o);
+    expect(rec.doubleCount.invalidLegacyAgents).toEqual(["agent-negative"]);
+    expect(rec.doubleCount.legacyCountedMinor).toBe("400");
+    expect(rec.doubleCount.authoritativeUsdAtomic).toBe("400");
+    expect(rec.findings.map((f) => f.code)).toContain("legacy_bridge_investigate");
+    expect(rec.ok).toBe(false);
+    await expect(A.postLegacyUsdBridge({ orgId: o, actor: "operator-1" })).rejects.toThrow(/negative|not an integer/i);
   });
 
   it("reports a shortfall, an unverified position and a missing opening as findings, never as a pass", async () => {

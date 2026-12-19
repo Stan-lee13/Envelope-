@@ -106,11 +106,15 @@ export function planLegacyUsdBridge(a: {
       status = "investigate";
       note = "The legacy balance is negative or not an integer; it cannot be bridged and must be investigated.";
     } else if (bridge) {
-      const changed = legacyAtomic.toString() !== bridge.legacyAtomic || asset.toString() !== bridge.legacyAtomic;
-      status = changed ? "bridged_changed" : "bridged";
-      note = changed
-        ? `This account was bridged at ${bridge.legacyAtomic} atomic units (entry ${bridge.openingEntryId}), but the legacy balance is now ${legacyAtomic} and the asset journal holds ${asset}. A second opening is refused; review the difference.`
-        : `Bridged by opening entry ${bridge.openingEntryId} (${bridge.openingRef}). Counted from the asset journal, not from legacy balances.`;
+      // The bridge records the opening balance and freezes the legacy book for this account. The asset journal
+      // balance is expected to change after the bridge (conversions, transfers, spending), so only a legacy
+      // balance change is a bridge conflict. A missing, altered or reversed opening entry is reported by
+      // `bridgeEntryFindings` and refused by the bridge itself.
+      const legacyChanged = legacyAtomic.toString() !== bridge.legacyAtomic;
+      status = legacyChanged ? "bridged_changed" : "bridged";
+      note = legacyChanged
+        ? `This account was bridged at ${bridge.legacyAtomic} atomic units (entry ${bridge.openingEntryId}), but the legacy balance is now ${legacyAtomic}. A second opening is refused; review the legacy change and mirror or reconcile it.`
+        : `Bridged by opening entry ${bridge.openingEntryId} (${bridge.openingRef}). The asset journal currently holds ${asset}; post-bridge asset activity is allowed. Counted from the asset journal, not from legacy balances.`;
     } else if (delta === 0n) {
       status = "matched";
       note = "The asset journal already matches this legacy account for the mapped owner.";
@@ -190,6 +194,42 @@ async function readBridgePlanInTx(tx: Tx, orgId: string) {
   return { accts, records, plan: planLegacyUsdBridge({ accounts: accts, assetBalances: assetRows, assetId: LEGACY_USD_ASSET_ID, bridges: records }) };
 }
 
+export type BridgeEntryFinding = {
+  code: "bridge_entry_missing" | "bridge_entry_mismatch" | "bridge_entry_reversed";
+  agent: string;
+  detail: string;
+};
+
+/** Verify every bridge record against its opening journal entry inside one organization. Read-only. */
+export async function bridgeEntryFindings(
+  orgId: string, records: LegacyBridgeRecord[], db: Pick<ReturnType<typeof getDb>, "select"> = getDb(),
+): Promise<BridgeEntryFinding[]> {
+  if (records.length === 0) return [];
+  const ids = records.map((b) => b.openingEntryId);
+  const [entryRows, reversalRows] = await Promise.all([
+    db.select().from(journalEntries).where(and(eq(journalEntries.orgId, orgId), inArray(journalEntries.id, ids))),
+    db.select().from(journalEntries).where(and(eq(journalEntries.orgId, orgId), eq(journalEntries.kind, "reversal"), inArray(journalEntries.reversesEntryId, ids))),
+  ]);
+  const entryById = new Map(entryRows.map((e) => [e.id, e]));
+  const reversedIds = new Set(reversalRows.map((r) => r.reversesEntryId));
+  const out: BridgeEntryFinding[] = [];
+  for (const b of records) {
+    const e = entryById.get(b.openingEntryId);
+    if (!e) {
+      out.push({ code: "bridge_entry_missing", agent: b.agent, detail: `Bridge record for agent ${b.agent} names journal entry ${b.openingEntryId}, which does not exist for this organization.` });
+      continue;
+    }
+    const meta = (e.metadata ?? {}) as { bridge?: unknown; legacyAtomic?: unknown; agent?: unknown };
+    if (meta.bridge !== "legacy-usd-v1" || meta.legacyAtomic !== String(b.legacyAtomic) || meta.agent !== b.agent || e.ref !== b.openingRef) {
+      out.push({ code: "bridge_entry_mismatch", agent: b.agent, detail: `Bridge record for agent ${b.agent} does not match journal entry ${b.openingEntryId} (reference, agent, amount or bridge metadata differs).` });
+    }
+    if (reversedIds.has(b.openingEntryId)) {
+      out.push({ code: "bridge_entry_reversed", agent: b.agent, detail: `The opening entry ${b.openingEntryId} for bridged agent ${b.agent} was reversed; the bridge record no longer has its journal backing.` });
+    }
+  }
+  return out;
+}
+
 /**
  * Post the controlled legacy USD bridge for one organization. One transaction, under one organization lock.
  *
@@ -211,6 +251,13 @@ export async function postLegacyUsdBridge(input: PostLegacyBridgeInput, outer?: 
   const run = async (tx: Tx): Promise<LegacyBridgeResult> => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`legacy-usd-bridge|${orgId}`}, 0))`);
     const before = await readBridgePlanInTx(tx, orgId);
+
+    // A bridge row without a valid opening entry (missing, altered or reversed) is never a usable bridge.
+    // Refuse before posting anything so a second opening can never cover a broken one.
+    const broken = await bridgeEntryFindings(orgId, before.records, tx);
+    if (broken.length) {
+      throw new UserFacingError(`The legacy USD bridge is refused: ${broken.map((f) => f.agent).join(", ")} has a missing, altered or reversed opening entry. A second opening is never posted; review the bridge record. Nothing was posted.`, 409);
+    }
 
     const invalid = before.plan.rows.filter((r) => r.status === "investigate");
     if (invalid.length) {
@@ -307,6 +354,8 @@ export type DoubleCountProof = {
   authoritativeUsdAtomic: string;
   /** A naive sum of both books would be this much; it must never be used as the liability. */
   naiveBothBooksAtomic: string;
+  /** Legacy accounts with a negative or non-integer balance: excluded from the liability total and reported separately. */
+  invalidLegacyAgents: string[];
   /** True when any agent appears in both counted sets. Must be false for a sound reconciliation. */
   doubleCounted: boolean;
 };
@@ -448,27 +497,14 @@ export async function unifiedReconciliation(orgId: string): Promise<UnifiedRecon
 
   // 3b. Verify every bridge record against its opening journal entry. A bridge row without a matching,
   // non-reversed entry is not a bridge.
-  if (bridgeRows.length) {
-    const ids = bridgeRows.map((b) => b.openingEntryId);
-    const [entryRows, reversalRows] = await Promise.all([
-      db.select().from(journalEntries).where(and(eq(journalEntries.orgId, orgId), inArray(journalEntries.id, ids))),
-      db.select().from(journalEntries).where(and(eq(journalEntries.orgId, orgId), eq(journalEntries.kind, "reversal"), inArray(journalEntries.reversesEntryId, ids))),
-    ]);
-    const entryById = new Map(entryRows.map((e) => [e.id, e]));
-    const reversedIds = new Set(reversalRows.map((r) => r.reversesEntryId));
-    for (const b of bridgeRows) {
-      const e = entryById.get(b.openingEntryId);
-      if (!e) {
-        add("bridge_entry_missing", "error", `Bridge record for agent ${b.agent} names journal entry ${b.openingEntryId}, which does not exist for this organization.`, b.agent);
-        continue;
-      }
-      const meta = (e.metadata ?? {}) as { bridge?: unknown; legacyAtomic?: unknown; agent?: unknown };
-      if (meta.bridge !== "legacy-usd-v1" || meta.legacyAtomic !== String(b.legacyAtomic) || meta.agent !== b.agent || e.ref !== b.openingRef) {
-        add("bridge_entry_mismatch", "error", `Bridge record for agent ${b.agent} does not match journal entry ${b.openingEntryId} (reference, agent, amount or bridge metadata differs).`, b.agent);
-      }
-      if (reversedIds.has(b.openingEntryId)) {
-        add("bridge_entry_reversed", "error", `The opening entry ${b.openingEntryId} for bridged agent ${b.agent} was reversed; the bridge record no longer has its journal backing.`, b.agent);
-      }
+  const recordList = bridgeRows.map(bridgeRecordOf);
+  for (const f of await bridgeEntryFindings(orgId, recordList, db)) add(f.code, "error", f.detail, f.agent);
+
+  // A bridge record without a legacy account is still verified above; report it so it is not invisible.
+  const legacyAgentsNow = new Set(acctRows.map((a) => a.agent));
+  for (const b of bridgeRows) {
+    if (!legacyAgentsNow.has(b.agent)) {
+      add("legacy_bridge_orphaned", "warning", `Bridge record for agent ${b.agent} has no legacy account in this organization. Its asset-journal balance is still counted once from the journal.`, b.agent);
     }
   }
 
@@ -484,13 +520,20 @@ export async function unifiedReconciliation(orgId: string): Promise<UnifiedRecon
   // 4b. One count per owner. A bridged legacy account is counted from the asset journal, never from legacy.
   // An unbridged legacy agent that happens to have an asset-journal balance is counted from legacy only until
   // it is bridged (the mismatch is already a finding above). Other asset-journal USD owners are included once.
-  const legacyAgents = new Set(acctRows.map((a) => a.agent));
+  const legacyAgents = legacyAgentsNow;
   const bridgedAgents = new Set(bridgeRows.map((b) => b.agent));
   const legacyCountedAgents: string[] = [];
+  const invalidLegacyAgents: string[] = [];
   let legacyCountedMinor = 0n;
   for (const a of acctRows) {
     if (bridgedAgents.has(a.agent)) continue;
     legacyCountedAgents.push(a.agent);
+    // A negative or non-integer legacy balance is invalid: report it, but never let it reduce the total
+    // liability and hide a provider-liquidity shortfall.
+    if (!Number.isSafeInteger(a.balanceMinor) || a.balanceMinor < 0) {
+      invalidLegacyAgents.push(a.agent);
+      continue;
+    }
     legacyCountedMinor += BigInt(a.balanceMinor);
   }
   const usdRows = assetBalances.filter((b) => b.assetId === LEGACY_USD_ASSET_ID);
@@ -518,6 +561,7 @@ export async function unifiedReconciliation(orgId: string): Promise<UnifiedRecon
     assetJournalCountedAtomic: assetJournalCountedAtomic.toString(),
     authoritativeUsdAtomic: authoritativeUsdAtomic.toString(),
     naiveBothBooksAtomic: naiveBothBooksAtomic.toString(),
+    invalidLegacyAgents: [...invalidLegacyAgents].sort(),
     doubleCounted: overlap.length > 0,
   };
 
