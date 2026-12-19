@@ -409,6 +409,7 @@ export type UnifiedReconciliation = {
     note: string;
   };
   fees: { recordedMinor: number; note: string };
+  fundingProvenance: Array<{ agent: string; rail: string; currency: string; minor: number }>;
   findings: UnifiedFinding[];
   ok: boolean;
 };
@@ -462,6 +463,14 @@ export async function unifiedReconciliation(orgId: string): Promise<UnifiedRecon
   ]);
 
   // One aggregate query for the organization's ledger, grouped by currency.
+  // Funding provenance: which rail funded each agent's internal balance.
+  const provenanceRows = (await db.execute(
+    sql`select agent, rail, currency, coalesce(sum(delta_minor), 0)::int as minor from ledger where org_id = ${orgId} group by agent, rail, currency order by agent, rail, currency`,
+  )) as unknown as Array<{ agent: string; rail: string; currency: string; minor: number | string }>;
+  const fundingProvenance = provenanceRows
+    .map((r) => ({ agent: String(r.agent), rail: String(r.rail), currency: String(r.currency), minor: Number(r.minor) }))
+    .filter((r) => r.minor !== 0);
+
   const ledgerAgg = (await db.execute(
     sql`select currency, coalesce(sum(delta_minor), 0)::int as minor, count(*)::int as entries from ledger where org_id = ${orgId} group by currency order by currency`,
   )) as unknown as Array<{ currency: string; minor: number | string; entries: number | string }>;
@@ -624,6 +633,7 @@ export async function unifiedReconciliation(orgId: string): Promise<UnifiedRecon
       recordedMinor: feesRecorded,
       note: "Only fees already recorded from provider statements are shown. Unrecorded future fees are unknown and no fee rate is guessed.",
     },
+    fundingProvenance,
     findings, ok: findings.every((f) => f.severity !== "error"),
   };
 }
