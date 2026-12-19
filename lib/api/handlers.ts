@@ -342,6 +342,14 @@ export const handlers: Record<string, Handler> = {
     if (!operatorRequest(headers)) return { status: 403, body: { error: "The provider statement is deployment-level and spans every organization, so it needs the operator credential (set ENVELOPE_OPERATOR_SECRET and send it as a bearer token)." } };
     return { body: { ...(await K.statement()), scope: "deployment" } };
   },
+  /** Controlled legacy USD bridge. Operator action: posts deterministic opening entries once per legacy account. */
+  "POST /api/accounting/bridge/legacy-usd": async ({ body, headers }) => {
+    const secret = process.env.ENVELOPE_OPERATOR_SECRET;
+    if (!secret) return { status: 503, body: { error: "The legacy USD bridge is an operator action and is switched off until ENVELOPE_OPERATOR_SECRET is configured." } };
+    if (!operatorRequest(headers)) return { status: 403, body: { error: "The legacy USD bridge is an operator action. Present the operator bearer credential." } };
+    const b = z.object({ orgId: z.string().min(1).max(200), actor: z.string().min(1).max(200) }).parse(body);
+    return { body: await ACC.postLegacyUsdBridge({ orgId: b.orgId, actor: b.actor }) };
+  },
   /** Read-only unified reconciliation: legacy books, provider positions and asset journal, side by side. Posts nothing. */
   "GET /api/accounting/reconciliation": async ({ scope, headers }) => {
     if (!scope) return { status: 401, body: { error: "Sign in to read reconciliation." } };

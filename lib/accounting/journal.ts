@@ -365,7 +365,7 @@ function atomicInput(amount: string | bigint, assetId: string): bigint {
  */
 export async function fundAssetAccount(a: {
   orgId: string; ownerKind: BalanceOwnerKind; ownerId: string; assetId: string; amount: string | bigint;
-  ref: string; rail?: string; memo?: string;
+  ref: string; rail?: string; memo?: string; metadata?: Record<string, unknown>;
 }, outer?: Tx): Promise<PostedEntry> {
   const asset = accountingAsset(a.assetId);
   const amount = atomicInput(a.amount, asset.id);
@@ -385,7 +385,7 @@ export async function fundAssetAccount(a: {
       { accountId: source.id, assetId: asset.id, atomic: amount, memo: "asset side" },
       { accountId: owner.accounts.available, assetId: asset.id, atomic: -amount, memo: "owner available" },
     ],
-    metadata: { fundingSource: a.rail ?? "operator" },
+    metadata: { fundingSource: a.rail ?? "operator", ...(a.metadata ?? {}) },
   }, outer);
 }
 

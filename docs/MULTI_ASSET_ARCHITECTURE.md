@@ -176,6 +176,8 @@ PostgreSQL 16 with `DB_POOL_MAX=8` in `tests/asset-concurrency.postgres.test.ts`
   `tests/concurrency.postgres.test.ts` (truncate `paypal_events`/`paypal_calls` in `beforeEach`). Both are
   documented in the implementation report.
 
+**Stage 2 bridge (migration `0023`):** `legacy_usd_bridge` records one bridged legacy agent account per row. `postLegacyUsdBridge` posts the deterministic opening `legacy-usd-opening:<agent>` once under an organization lock; unique indexes and the composite FK to `journal_entries(id, org_id)` prevent a second opening. `unifiedReconciliation` counts a bridged owner from the asset journal only and an unbridged legacy owner from legacy only, and reports `naiveBothBooksAtomic` only as the wrong sum that double counting would produce. See `docs/TRANSACTION_IDENTITY.md`.
+
 ## 9. Next milestone (Phase 2)
 
 Build the provider-neutral conversion domain on top of this layer: quote interface with time-bound quotes,

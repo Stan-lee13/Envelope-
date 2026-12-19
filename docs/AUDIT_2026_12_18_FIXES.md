@@ -91,10 +91,18 @@ No migrations were added. No existing tests were removed or weakened.
 - **Operator route:** `GET /api/accounting/reconciliation` is a session route with `statement.read` (`lib/api/route-policy.ts`, route matrix regenerated, `SESSION_READS` updated). An organization gets only its own three-book view; deployment-wide positions/totals need `ENVELOPE_OPERATOR_SECRET` and are labelled `scope: "deployment"`.
 - **Tests:** `tests/unified-reconciliation.test.ts` has pure tests for buffer parsing, spendable arithmetic, bridge mapping and the route classification, plus real-PostgreSQL tests for the preview/reconciliation and the buffer guard (skipped locally without `TEST_DATABASE_URL`).
 
+## C6. Controlled legacy USD bridge (sixth pass)
+
+- **Migration `0023_legacy_usd_bridge.sql`** adds `legacy_usd_bridge` (unique on org+agent, org+opening ref and opening entry; composite FK to `journal_entries(id, org_id)`; RLS enabled). Migration count is now 24 files (`0000`–`0023`). `REQUIRED_RLS_TABLES` includes `legacy_usd_bridge`.
+- **`postLegacyUsdBridge`** posts one deterministic opening entry (`legacy-usd-opening:<agent>`) per unbridged legacy USD account under the organization lock, records the bridge row, replans in the same transaction and rolls back if anything is unfinished. It is idempotent (repeat returns `duplicate: true`, no new row or entry), serialises concurrent calls, and refuses invalid balances, negative differences and post-bridge changes. No legacy row is changed and no provider money moves.
+- **No-double-count proof:** `unifiedReconciliation` returns `bridgeRecords` and `doubleCount`. Bridged agents count from the asset journal only; unbridged legacy agents count from legacy only; `authoritativeUsdAtomic` is the one-count liability and coverage uses it. `naiveBothBooksAtomic` is shown as the wrong naive sum and never used. Bridge rows are verified against their opening entries (missing, reversed, metadata mismatch are errors).
+- **Operator API:** `POST /api/accounting/bridge/legacy-usd` is an operator-key route (503 without `ENVELOPE_OPERATOR_SECRET`, 403 without the bearer credential). Route matrix regenerated.
+- **Tests:** `tests/unified-reconciliation.test.ts` now has pure tests for bridged/changed planning and route policy, plus 6 real-PostgreSQL tests covering preview, post, repeat idempotency, mixed one-count arithmetic, concurrent calls, changed/diverged refusal and reversed opening detection.
+
 ## D. Verification
 
 - `npm run lint` (`tsc --noEmit`): passed.
-- `npm test`: 18 files passed / 39 skipped; 314 tests passed / 315 skipped (629 total). Skipped suites require `TEST_DATABASE_URL` (no PostgreSQL available in this environment). This includes the new pure tests in `tests/unified-reconciliation.test.ts`; its 3 database tests were skipped here.
+- `npm test`: 18 files passed / 39 skipped; 315 tests passed / 318 skipped (633 total) after this pass. Skipped suites require `TEST_DATABASE_URL` (no PostgreSQL available in this environment). This includes the new pure tests in `tests/unified-reconciliation.test.ts`; its 6 database tests were skipped here.
 - `npm run build`: passed.
 - Route matrix regenerated with `npx tsx scripts/route-matrix.ts`.
 - Not run here: `npm run test:concurrency`, `npm run db:upgrade-check`, real PostgreSQL 16/18 acceptance. Run via the existing CI workflow.

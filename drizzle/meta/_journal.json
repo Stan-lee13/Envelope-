@@ -162,6 +162,13 @@
       "when": 1796967200000,
       "tag": "0022_conversion_reviews",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1796980000000,
+      "tag": "0023_legacy_usd_bridge",
+      "breakpoints": true
     }
   ]
 }

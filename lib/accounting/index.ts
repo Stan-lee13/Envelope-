@@ -23,6 +23,6 @@ export type { TransactionIdentity, TransactionProviderRef } from "./transaction"
 export { assessLiquidity, liquidityBufferMinor, parseLiquidityBuffer, spendableAtProvider } from "./liquidity";
 export type { LiquidityAssessment } from "./liquidity";
 export {
-  LEGACY_USD_ASSET_ID, deploymentReconciliation, planLegacyUsdBridge, previewLegacyUsdBridge, unifiedReconciliation,
+  LEGACY_USD_ASSET_ID, deploymentReconciliation, planLegacyUsdBridge, postLegacyUsdBridge, previewLegacyUsdBridge, unifiedReconciliation,
 } from "./bridge";
-export type { AssetJournalView, BridgeAssetBalance, LegacyBridgeAccount, LegacyBridgePlan, LegacyBridgeRow, LegacyInternalView, UnifiedFinding, UnifiedReconciliation } from "./bridge";
+export type { AssetJournalView, BridgeAssetBalance, DoubleCountProof, LegacyBridgeAccount, LegacyBridgePlan, LegacyBridgeRecord, LegacyBridgeResult, LegacyBridgeRow, LegacyInternalView, PostLegacyBridgeInput, UnifiedFinding, UnifiedReconciliation } from "./bridge";

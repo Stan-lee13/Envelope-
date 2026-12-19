@@ -978,6 +978,30 @@ export const journalPostings = pgTable("journal_postings", {
   check("journal_postings_non_zero", sql`${t.atomic} <> 0`),
 ]);
 
+/**
+ * Controlled legacy USD bridge (Stage 2). One row per legacy agent account moved into the asset journal.
+ * The unique indexes on (org, agent), (org, opening_ref) and opening_entry_id make a second opening entry for
+ * the same account impossible. The opening entry must belong to the same organization (composite FK).
+ */
+export const legacyUsdBridge = pgTable("legacy_usd_bridge", {
+  id: bigserial("id", { mode: "number" }).primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id),
+  agent: text("agent").notNull(),
+  assetId: text("asset_id").notNull().references(() => assets.id),
+  /** The legacy balance at bridge time, in atomic units of the asset (USD minor units). */
+  legacyAtomic: numeric("legacy_atomic", { precision: 78, scale: 0 }).notNull(),
+  openingEntryId: bigint("opening_entry_id", { mode: "number" }).notNull(),
+  openingRef: text("opening_ref").notNull(),
+  bridgedBy: text("bridged_by").notNull(),
+  bridgedAt: ts("bridged_at").notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("legacy_usd_bridge_org_agent").on(t.orgId, t.agent),
+  uniqueIndex("legacy_usd_bridge_org_ref").on(t.orgId, t.openingRef),
+  uniqueIndex("legacy_usd_bridge_opening_entry").on(t.openingEntryId),
+  foreignKey({ name: "legacy_usd_bridge_entry_org_fk", columns: [t.openingEntryId, t.orgId], foreignColumns: [journalEntries.id, journalEntries.orgId] }),
+  check("legacy_usd_bridge_positive", sql`${t.legacyAtomic} > 0`),
+]);
+
 // ---------------------------------------------------------------------------
 // Conversion domain (Phase 2).
 //
@@ -1132,6 +1156,7 @@ export type LedgerAccount = typeof ledgerAccounts.$inferSelect;
 export type AssetBalance = typeof assetBalances.$inferSelect;
 export type JournalEntry = typeof journalEntries.$inferSelect;
 export type JournalPosting = typeof journalPostings.$inferSelect;
+export type LegacyUsdBridgeRow = typeof legacyUsdBridge.$inferSelect;
 export type ConversionQuoteRow = typeof conversionQuotes.$inferSelect;
 export type ConversionRow = typeof conversions.$inferSelect;
 export type ConversionEventRow = typeof conversionEvents.$inferSelect;

@@ -24,7 +24,7 @@ import { assertTenantRoleName, tenantRole } from "../db/tenant-context";
 export const REQUIRED_RLS_TABLES = [
   "accounts", "audit_log", "blocks", "cards", "ledger", "roots", "spends", "transfers",
   "asset_balances", "concordium_identities", "concordium_payments", "concordium_wallet_bindings",
-  "conversion_events", "conversion_quotes", "conversion_reviews", "conversions", "journal_entries", "journal_postings", "ledger_accounts",
+  "conversion_events", "conversion_quotes", "conversion_reviews", "conversions", "journal_entries", "journal_postings", "ledger_accounts", "legacy_usd_bridge",
 ] as const;
 
 export type TenantRoleProblem = { code: string; detail: string };

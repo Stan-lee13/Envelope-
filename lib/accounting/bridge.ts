@@ -7,26 +7,35 @@
  *   • provider positions (`position_entries`) — what actually arrived at or left a provider account;
  *   • asset journal (`ledger_accounts`, `journal_entries`, `asset_balances`) — asset-specific double entry.
  *
- * This module compares them side by side and never merges, nets or rewrites them. It also computes the
- * canonical mapping and the opening entries that a later, controlled bridge would use. It posts nothing:
- * there is no code here that writes a journal entry or moves money. That is deliberate. A bridge must first
- * be reviewed against real data and prove that no transaction is counted in both systems.
+ * This module compares them side by side and never merges them. The preview is read-only. The controlled
+ * bridge (`postLegacyUsdBridge`) is an explicit operator action: it posts one opening entry per legacy agent
+ * account under the deterministic reference `legacy-usd-opening:<agent>`, records it in `legacy_usd_bridge` and
+ * refuses to post a second time. Unique database indexes and the service lock make the bridge idempotent.
  *
  * Canonical mapping used for the legacy USD bridge:
  *   legacy account `agent` (USD minor units) → asset owner { ownerKind: "agent", ownerId: agent }, asset `fiat:USD`.
  * USD has 2 decimals, so one minor unit is one atomic unit. No conversion or rounding is applied.
+ *
+ * No double counting: once an account is bridged, reconciliation counts it from the asset journal only and
+ * excludes it from the legacy total (`doubleCount` in `unifiedReconciliation`). The legacy balance is never
+ * changed by the bridge; the bridge record proves which book is authoritative for that owner.
  */
-import { asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { getDb } from "../db";
-import { accounts, roots } from "../db/schema";
-import { assetBalancesFor, reconcileAssetJournal, type AssetBalanceView, type JournalReconciliation } from "./journal";
+import { accounts, assetBalances, journalEntries, legacyUsdBridge, roots, type LegacyUsdBridgeRow } from "../db/schema";
+import { UserFacingError } from "../errors";
+import { assetBalancesFor, fundAssetAccount, reconcileAssetJournal, type AssetBalanceView, type JournalReconciliation } from "./journal";
 import { liquidityBufferMinor } from "./liquidity";
 import { positionsFor, type Position } from "./positions";
+
+type Tx = Parameters<Parameters<ReturnType<typeof getDb>["transaction"]>[0]>[0];
 
 export const LEGACY_USD_ASSET_ID = "fiat:USD" as const;
 
 export type LegacyBridgeAccount = { agent: string; orgId?: string | null; balanceMinor: number };
 export type BridgeAssetBalance = Pick<AssetBalanceView, "ownerKind" | "ownerId" | "assetId" | "availableAtomic" | "reservedAtomic" | "pendingAtomic" | "frozenAtomic">;
+
+export type LegacyBridgeRecord = { agent: string; legacyAtomic: string; openingEntryId: number; openingRef: string };
 
 export type LegacyBridgeRow = {
   agent: string;
@@ -35,12 +44,16 @@ export type LegacyBridgeRow = {
   legacyAtomic: string;
   mappedAssetId: typeof LEGACY_USD_ASSET_ID;
   owner: { ownerKind: "agent"; ownerId: string };
-  /** Deterministic opening reference a future controlled bridge would use. Not posted here. */
+  /** Deterministic opening reference for this account. */
   openingRef: string;
   assetAtomic: string;
   deltaAtomic: string;
   needsOpening: boolean;
-  status: "matched" | "opening_needed" | "investigate";
+  /** True when a `legacy_usd_bridge` row exists for this account: counted from the asset journal only. */
+  bridged: boolean;
+  /** The journal entry that carries the bridge, when bridged. */
+  openingEntryId: number | null;
+  status: "matched" | "opening_needed" | "bridged" | "bridged_changed" | "investigate";
   note: string;
 };
 
@@ -48,11 +61,16 @@ export type LegacyBridgePlan = {
   assetId: typeof LEGACY_USD_ASSET_ID;
   rows: LegacyBridgeRow[];
   totals: { legacyMinor: number; assetAtomic: string; deltaAtomic: string };
-  /** True when at least one row has a non-zero difference. Nothing is written by this module. */
+  /** True when at least one unbridged row has a non-zero difference. */
   needsOpening: boolean;
+  /** The preview never writes; use `postLegacyUsdBridge` for the controlled operator action. */
   write: "none";
   note: string;
 };
+
+export function bridgeRecordOf(r: LegacyUsdBridgeRow): LegacyBridgeRecord {
+  return { agent: r.agent, legacyAtomic: String(r.legacyAtomic), openingEntryId: r.openingEntryId, openingRef: r.openingRef };
+}
 
 function assetTotalOf(balances: BridgeAssetBalance[], ownerKind: string, ownerId: string, assetId: string): bigint {
   let total = 0n;
@@ -67,8 +85,11 @@ function assetTotalOf(balances: BridgeAssetBalance[], ownerKind: string, ownerId
  * Pure bridge preview. Shows, per legacy agent account, what the asset journal holds for the mapped owner
  * and the exact difference. A difference is never silently treated as zero, and the plan never writes.
  */
-export function planLegacyUsdBridge(a: { accounts: LegacyBridgeAccount[]; assetBalances: BridgeAssetBalance[]; assetId?: string }): LegacyBridgePlan {
+export function planLegacyUsdBridge(a: {
+  accounts: LegacyBridgeAccount[]; assetBalances: BridgeAssetBalance[]; assetId?: string; bridges?: LegacyBridgeRecord[];
+}): LegacyBridgePlan {
   const assetId = (a.assetId ?? LEGACY_USD_ASSET_ID) as typeof LEGACY_USD_ASSET_ID;
+  const bridgeByAgent = new Map((a.bridges ?? []).map((b) => [b.agent, b]));
   const rows: LegacyBridgeRow[] = [];
   let totalLegacy = 0n;
   let totalAsset = 0n;
@@ -77,20 +98,36 @@ export function planLegacyUsdBridge(a: { accounts: LegacyBridgeAccount[]; assetB
     const legacyAtomic = valid ? BigInt(acct.balanceMinor) : 0n;
     const asset = assetTotalOf(a.assetBalances, "agent", acct.agent, assetId);
     const delta = legacyAtomic - asset;
-    const status: LegacyBridgeRow["status"] = !valid ? "investigate" : delta === 0n ? "matched" : "opening_needed";
-    const note = !valid
-      ? "The legacy balance is negative or not an integer; it cannot be bridged and must be investigated."
-      : delta === 0n
-        ? "The asset journal already matches this legacy account for the mapped owner."
-        : asset === 0n
-          ? "No asset-journal balance exists for the mapped owner yet; a future opening entry would post this amount from the operator funding account. Nothing was posted."
-          : delta > 0n
-            ? "The asset journal holds less than the legacy account; a future opening entry would post the difference. Nothing was posted."
-            : "The asset journal holds more than the legacy account; investigate before any bridge.";
+    const bridge = bridgeByAgent.get(acct.agent);
+    const bridged = Boolean(bridge);
+    let status: LegacyBridgeRow["status"];
+    let note: string;
+    if (!valid) {
+      status = "investigate";
+      note = "The legacy balance is negative or not an integer; it cannot be bridged and must be investigated.";
+    } else if (bridge) {
+      const changed = legacyAtomic.toString() !== bridge.legacyAtomic || asset.toString() !== bridge.legacyAtomic;
+      status = changed ? "bridged_changed" : "bridged";
+      note = changed
+        ? `This account was bridged at ${bridge.legacyAtomic} atomic units (entry ${bridge.openingEntryId}), but the legacy balance is now ${legacyAtomic} and the asset journal holds ${asset}. A second opening is refused; review the difference.`
+        : `Bridged by opening entry ${bridge.openingEntryId} (${bridge.openingRef}). Counted from the asset journal, not from legacy balances.`;
+    } else if (delta === 0n) {
+      status = "matched";
+      note = "The asset journal already matches this legacy account for the mapped owner.";
+    } else if (delta > 0n) {
+      status = "opening_needed";
+      note = asset === 0n
+        ? "No asset-journal balance exists for the mapped owner yet; the controlled bridge would post this amount from the operator funding account."
+        : "The asset journal holds less than the legacy account; the controlled bridge would post the difference.";
+    } else {
+      status = "opening_needed";
+      note = "The asset journal holds more than the legacy account; the bridge refuses to post and this must be investigated.";
+    }
     rows.push({
       agent: acct.agent, legacyMinor: acct.balanceMinor, legacyAtomic: legacyAtomic.toString(), mappedAssetId: assetId,
       owner: { ownerKind: "agent", ownerId: acct.agent }, openingRef: `legacy-usd-opening:${acct.agent}`,
-      assetAtomic: asset.toString(), deltaAtomic: delta.toString(), needsOpening: delta !== 0n, status, note,
+      assetAtomic: asset.toString(), deltaAtomic: delta.toString(), needsOpening: !bridged && valid && delta !== 0n,
+      bridged, openingEntryId: bridge?.openingEntryId ?? null, status, note,
     });
     totalLegacy += legacyAtomic;
     totalAsset += asset;
@@ -100,17 +137,137 @@ export function planLegacyUsdBridge(a: { accounts: LegacyBridgeAccount[]; assetB
     assetId, rows,
     totals: { legacyMinor: Number(totalLegacy), assetAtomic: totalAsset.toString(), deltaAtomic: deltaTotal.toString() },
     needsOpening: rows.some((r) => r.needsOpening), write: "none",
-    note: "Read-only preview. The asset journal is not yet the authoritative book for legacy PayPal/USD balances. No entry is posted and no balance is moved by this function.",
+    note: "Preview only. The controlled bridge is an explicit operator action and posts one deterministic opening entry per unbridged legacy account. This preview writes nothing.",
   };
 }
 
-/** Read the organization's legacy USD accounts and asset-journal balances and return the read-only plan. */
+/** Read the organization's legacy USD accounts, bridge records and asset-journal balances, then return the preview. */
 export async function previewLegacyUsdBridge(orgId: string): Promise<LegacyBridgePlan> {
   if (!orgId || !orgId.trim()) throw new Error("A bridge preview needs an organization.");
-  const accts = await getDb().select({ agent: accounts.agent, orgId: accounts.orgId, balanceMinor: accounts.balanceMinor })
-    .from(accounts).where(eq(accounts.orgId, orgId)).orderBy(asc(accounts.agent));
-  const balances = await assetBalancesFor(orgId, { assetId: LEGACY_USD_ASSET_ID });
-  return planLegacyUsdBridge({ accounts: accts, assetBalances: balances });
+  const db = getDb();
+  const [accts, balances, bridges] = await Promise.all([
+    db.select({ agent: accounts.agent, orgId: accounts.orgId, balanceMinor: accounts.balanceMinor })
+      .from(accounts).where(eq(accounts.orgId, orgId)).orderBy(asc(accounts.agent)),
+    assetBalancesFor(orgId, { assetId: LEGACY_USD_ASSET_ID }),
+    db.select().from(legacyUsdBridge).where(eq(legacyUsdBridge.orgId, orgId)).orderBy(asc(legacyUsdBridge.agent)),
+  ]);
+  return planLegacyUsdBridge({ accounts: accts, assetBalances: balances, bridges: bridges.map(bridgeRecordOf) });
+}
+
+// ---------------------------------------------------------------------------
+// Controlled legacy USD bridge (operator action, idempotent)
+// ---------------------------------------------------------------------------
+
+export type PostLegacyBridgeInput = { orgId: string; actor: string };
+
+export type LegacyBridgeResult = {
+  orgId: string;
+  actor: string;
+  assetId: typeof LEGACY_USD_ASSET_ID;
+  readOnly: false;
+  /** The plan after the operation. Every row should be bridged or matched. */
+  plan: LegacyBridgePlan;
+  posted: Array<{ agent: string; legacyAtomic: string; openingRef: string; entryId: number; duplicate: boolean }>;
+  alreadyBridged: LegacyBridgeRecord[];
+  duplicate: boolean;
+  totals: { bridgedCount: number; bridgedAtomic: string };
+  note: string;
+};
+
+async function readBridgePlanInTx(tx: Tx, orgId: string) {
+  const [accts, balanceRows, bridgeRows] = await Promise.all([
+    tx.select({ agent: accounts.agent, orgId: accounts.orgId, balanceMinor: accounts.balanceMinor })
+      .from(accounts).where(eq(accounts.orgId, orgId)).orderBy(asc(accounts.agent)),
+    tx.select().from(assetBalances).where(and(eq(assetBalances.orgId, orgId), eq(assetBalances.assetId, LEGACY_USD_ASSET_ID))),
+    tx.select().from(legacyUsdBridge).where(eq(legacyUsdBridge.orgId, orgId)).orderBy(asc(legacyUsdBridge.agent)),
+  ]);
+  const records = bridgeRows.map(bridgeRecordOf);
+  const assetRows: BridgeAssetBalance[] = balanceRows.map((b) => ({
+    ownerKind: b.ownerKind, ownerId: b.ownerId, assetId: b.assetId,
+    availableAtomic: String(b.availableAtomic), reservedAtomic: String(b.reservedAtomic),
+    pendingAtomic: String(b.pendingAtomic), frozenAtomic: String(b.frozenAtomic),
+  }));
+  return { accts, records, plan: planLegacyUsdBridge({ accounts: accts, assetBalances: assetRows, assetId: LEGACY_USD_ASSET_ID, bridges: records }) };
+}
+
+/**
+ * Post the controlled legacy USD bridge for one organization. One transaction, under one organization lock.
+ *
+ *  • Each legacy account is mapped to asset owner { agent, agent } on fiat:USD with opening reference
+ *    `legacy-usd-opening:<agent>`.
+ *  • Only unbridged accounts with a positive difference get an opening entry. A negative difference, a
+ *    changed post-bridge balance or an invalid legacy balance refuses the whole operation.
+ *  • The opening entry is balanced funding (debit operator USD source, credit agent available) and carries
+ *    bridge metadata so reconciliation can verify it.
+ *  • Repeating the call posts nothing and returns `duplicate: true`; concurrency is serialised by the lock and
+ *    protected again by the unique indexes on `legacy_usd_bridge` and `journal_entries`.
+ */
+export async function postLegacyUsdBridge(input: PostLegacyBridgeInput, outer?: Tx): Promise<LegacyBridgeResult> {
+  const orgId = input.orgId?.trim();
+  if (!orgId) throw new UserFacingError("A legacy USD bridge needs an organization.", 422);
+  const actor = (input.actor ?? "").trim();
+  if (!actor || actor.length > 200) throw new UserFacingError("Name the operator who runs the bridge (1-200 characters).", 422);
+
+  const run = async (tx: Tx): Promise<LegacyBridgeResult> => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`legacy-usd-bridge|${orgId}`}, 0))`);
+    const before = await readBridgePlanInTx(tx, orgId);
+
+    const invalid = before.plan.rows.filter((r) => r.status === "investigate");
+    if (invalid.length) {
+      throw new UserFacingError(`The legacy USD bridge is refused: ${invalid.map((r) => r.agent).join(", ")} has a negative or non-integer legacy balance. Nothing was posted.`, 409);
+    }
+    const changed = before.plan.rows.filter((r) => r.status === "bridged_changed");
+    if (changed.length) {
+      throw new UserFacingError(`The legacy USD bridge is refused: ${changed.map((r) => r.agent).join(", ")} was bridged before and its legacy or journal balance has changed since. A second opening is never posted; review the difference.`, 409);
+    }
+    const diverged = before.plan.rows.filter((r) => !r.bridged && r.status === "opening_needed" && BigInt(r.deltaAtomic) < 0n);
+    if (diverged.length) {
+      throw new UserFacingError(`The legacy USD bridge is refused: ${diverged.map((r) => r.agent).join(", ")} already has more in the asset journal than in the legacy books. Nothing was posted.`, 409);
+    }
+
+    const posted: LegacyBridgeResult["posted"] = [];
+    for (const row of before.plan.rows) {
+      if (row.bridged || row.status !== "opening_needed") continue;
+      const delta = BigInt(row.deltaAtomic);
+      if (delta <= 0n) continue;
+      const entry = await fundAssetAccount({
+        orgId, ownerKind: "agent", ownerId: row.agent, assetId: LEGACY_USD_ASSET_ID, amount: delta,
+        ref: row.openingRef, memo: `Legacy USD opening balance for agent ${row.agent}`,
+        metadata: { bridge: "legacy-usd-v1", agent: row.agent, legacyAtomic: row.legacyAtomic },
+      }, tx);
+      const inserted = await tx.insert(legacyUsdBridge).values({
+        orgId, agent: row.agent, assetId: LEGACY_USD_ASSET_ID, legacyAtomic: row.legacyAtomic,
+        openingEntryId: entry.entry.id, openingRef: row.openingRef, bridgedBy: actor,
+      }).onConflictDoNothing().returning({ id: legacyUsdBridge.id });
+      if (!inserted[0]) {
+        const existing = await tx.query.legacyUsdBridge.findFirst({ where: and(eq(legacyUsdBridge.orgId, orgId), eq(legacyUsdBridge.agent, row.agent)) });
+        if (!existing || existing.openingEntryId !== entry.entry.id) {
+          throw new UserFacingError(`The legacy USD bridge hit a conflicting bridge record for ${row.agent}. Nothing was committed.`, 409);
+        }
+      }
+      posted.push({ agent: row.agent, legacyAtomic: row.legacyAtomic, openingRef: row.openingRef, entryId: entry.entry.id, duplicate: entry.duplicate });
+    }
+
+    // Verify the final state inside the same transaction. An unfinished row rolls the whole bridge back.
+    const after = await readBridgePlanInTx(tx, orgId);
+    const unfinished = after.plan.rows.filter((r) => r.status === "opening_needed" || r.status === "bridged_changed" || r.status === "investigate");
+    if (unfinished.length) {
+      throw new UserFacingError(`The legacy USD bridge could not complete for ${unfinished.map((r) => r.agent).join(", ")}. Nothing was committed.`, 409);
+    }
+    return {
+      orgId, actor, assetId: LEGACY_USD_ASSET_ID, readOnly: false, plan: after.plan, posted,
+      alreadyBridged: after.records, duplicate: posted.length === 0,
+      totals: {
+        bridgedCount: after.records.length,
+        bridgedAtomic: after.records.reduce((n, r) => n + BigInt(r.legacyAtomic), 0n).toString(),
+      },
+      note: posted.length === 0
+        ? "Every legacy USD account in this organization is already bridged or has no balance to bridge. No entry was posted."
+        : `Posted ${posted.length} deterministic opening entry or entries. Each bridged account is now counted from the asset journal only.`,
+    };
+  };
+
+  return outer ? run(outer) : getDb().transaction(run);
 }
 
 // ---------------------------------------------------------------------------
@@ -133,6 +290,27 @@ export type AssetJournalView = {
   note: string;
 };
 
+/** Proof that a bridged legacy account is counted from one book only. */
+export type DoubleCountProof = {
+  rule: string;
+  /** Accounts in `legacy_usd_bridge`: counted from the asset journal only. */
+  bridgedAgents: string[];
+  /** Legacy agents counted from the legacy balance (unbridged only). */
+  legacyCountedAgents: string[];
+  /** Legacy minor units counted from legacy balances (unbridged agents only). */
+  legacyCountedMinor: string;
+  /** Asset-journal atomic units counted for bridged agents. */
+  bridgedCountedAtomic: string;
+  /** All asset-journal USD atomic units included in the authoritative total (bridged agents plus non-legacy owners). */
+  assetJournalCountedAtomic: string;
+  /** One count per owner: unbridged legacy + asset journal counted without unbridged legacy agents. */
+  authoritativeUsdAtomic: string;
+  /** A naive sum of both books would be this much; it must never be used as the liability. */
+  naiveBothBooksAtomic: string;
+  /** True when any agent appears in both counted sets. Must be false for a sound reconciliation. */
+  doubleCounted: boolean;
+};
+
 export type UnifiedReconciliation = {
   scope: "organization";
   readOnly: true;
@@ -143,10 +321,15 @@ export type UnifiedReconciliation = {
     assetJournal: AssetJournalView;
   };
   bridge: LegacyBridgePlan;
+  bridgeRecords: LegacyBridgeRecord[];
+  doubleCount: DoubleCountProof;
   liquidity: {
     bufferMinor: number;
+    /** Legacy account balances only; kept for comparison. Coverage uses `authoritativeUsdAtomic`. */
     internalBalanceMinor: number;
     spendableProviderMinor: number;
+    /** One count per owner in fiat:USD atomic units (unbridged legacy + asset journal). */
+    authoritativeUsdAtomic: string;
     note: string;
   };
   fees: { recordedMinor: number; note: string };
@@ -193,12 +376,13 @@ export async function unifiedReconciliation(orgId: string): Promise<UnifiedRecon
   const now = new Date();
   const db = getDb();
 
-  const [acctRows, principals, journalRec, assetBalances, bridge] = await Promise.all([
+  const [acctRows, principals, journalRec, assetBalances, bridge, bridgeRows] = await Promise.all([
     db.select({ agent: accounts.agent, balanceMinor: accounts.balanceMinor }).from(accounts).where(eq(accounts.orgId, orgId)),
     principalsOfOrganization(orgId),
     reconcileAssetJournal(orgId),
     assetBalancesFor(orgId),
     previewLegacyUsdBridge(orgId),
+    db.select().from(legacyUsdBridge).where(eq(legacyUsdBridge.orgId, orgId)).orderBy(asc(legacyUsdBridge.agent)),
   ]);
 
   // One aggregate query for the organization's ledger, grouped by currency.
@@ -243,10 +427,12 @@ export async function unifiedReconciliation(orgId: string): Promise<UnifiedRecon
     add(`asset_journal_${f.code}`, "error", f.detail, f.ref);
   }
 
-  // 3. The bridge preview: legacy USD against the asset journal. Expected until the bridge is posted.
+  // 3. The bridge preview: legacy USD against the asset journal.
   for (const row of bridge.rows) {
     if (row.status === "investigate") {
       add("legacy_bridge_investigate", "error", `Agent ${row.agent}: ${row.note}`, row.agent);
+    } else if (row.status === "bridged_changed") {
+      add("legacy_bridged_balance_changed", "error", `Agent ${row.agent}: ${row.note}`, row.agent);
     } else if (row.status === "opening_needed") {
       const asset = BigInt(row.assetAtomic);
       const legacy = BigInt(row.legacyAtomic);
@@ -260,6 +446,32 @@ export async function unifiedReconciliation(orgId: string): Promise<UnifiedRecon
     }
   }
 
+  // 3b. Verify every bridge record against its opening journal entry. A bridge row without a matching,
+  // non-reversed entry is not a bridge.
+  if (bridgeRows.length) {
+    const ids = bridgeRows.map((b) => b.openingEntryId);
+    const [entryRows, reversalRows] = await Promise.all([
+      db.select().from(journalEntries).where(and(eq(journalEntries.orgId, orgId), inArray(journalEntries.id, ids))),
+      db.select().from(journalEntries).where(and(eq(journalEntries.orgId, orgId), eq(journalEntries.kind, "reversal"), inArray(journalEntries.reversesEntryId, ids))),
+    ]);
+    const entryById = new Map(entryRows.map((e) => [e.id, e]));
+    const reversedIds = new Set(reversalRows.map((r) => r.reversesEntryId));
+    for (const b of bridgeRows) {
+      const e = entryById.get(b.openingEntryId);
+      if (!e) {
+        add("bridge_entry_missing", "error", `Bridge record for agent ${b.agent} names journal entry ${b.openingEntryId}, which does not exist for this organization.`, b.agent);
+        continue;
+      }
+      const meta = (e.metadata ?? {}) as { bridge?: unknown; legacyAtomic?: unknown; agent?: unknown };
+      if (meta.bridge !== "legacy-usd-v1" || meta.legacyAtomic !== String(b.legacyAtomic) || meta.agent !== b.agent || e.ref !== b.openingRef) {
+        add("bridge_entry_mismatch", "error", `Bridge record for agent ${b.agent} does not match journal entry ${b.openingEntryId} (reference, agent, amount or bridge metadata differs).`, b.agent);
+      }
+      if (reversedIds.has(b.openingEntryId)) {
+        add("bridge_entry_reversed", "error", `The opening entry ${b.openingEntryId} for bridged agent ${b.agent} was reversed; the bridge record no longer has its journal backing.`, b.agent);
+      }
+    }
+  }
+
   // 4. Provider positions: negative, unverified, fees and pending are reported, never hidden.
   for (const p of providerPositions) {
     if (p.availableMinor < 0) add("provider_position_negative", "error", `${p.rail} ${p.currency} available position is ${p.availableMinor}: more left the provider account than arrived.`, p.rail);
@@ -269,11 +481,51 @@ export async function unifiedReconciliation(orgId: string): Promise<UnifiedRecon
     if (p.pendingMinor > 0) add("provider_pending", "info", `${p.rail} ${p.currency} has ${p.pendingMinor} minor units still pending at the provider.`, p.rail);
   }
 
-  // 5. Coverage: what the gateway owes in USD against USD positions attributed to this organization.
-  // The configured minimum buffer is reported but is a provider-account rule; it is applied before a payout,
-  // not subtracted from an organization's slice here.
-  if (balancesMinor > spendableProvider) {
-    add("provider_liquidity_shortfall", "error", `Internal USD balances are ${balancesMinor} minor units, but USD provider positions attributed to this organization provide ${spendableProvider} spendable minor units.`, null);
+  // 4b. One count per owner. A bridged legacy account is counted from the asset journal, never from legacy.
+  // An unbridged legacy agent that happens to have an asset-journal balance is counted from legacy only until
+  // it is bridged (the mismatch is already a finding above). Other asset-journal USD owners are included once.
+  const legacyAgents = new Set(acctRows.map((a) => a.agent));
+  const bridgedAgents = new Set(bridgeRows.map((b) => b.agent));
+  const legacyCountedAgents: string[] = [];
+  let legacyCountedMinor = 0n;
+  for (const a of acctRows) {
+    if (bridgedAgents.has(a.agent)) continue;
+    legacyCountedAgents.push(a.agent);
+    legacyCountedMinor += BigInt(a.balanceMinor);
+  }
+  const usdRows = assetBalances.filter((b) => b.assetId === LEGACY_USD_ASSET_ID);
+  const totalOf = (b: AssetBalanceView) => BigInt(b.availableAtomic) + BigInt(b.reservedAtomic) + BigInt(b.pendingAtomic) + BigInt(b.frozenAtomic);
+  let bridgedCountedAtomic = 0n;
+  let assetJournalCountedAtomic = 0n;
+  for (const b of usdRows) {
+    const total = totalOf(b);
+    if (b.ownerKind === "agent" && bridgedAgents.has(b.ownerId)) bridgedCountedAtomic += total;
+    if (b.ownerKind === "agent" && legacyAgents.has(b.ownerId) && !bridgedAgents.has(b.ownerId)) continue;
+    assetJournalCountedAtomic += total;
+  }
+  const authoritativeUsdAtomic = legacyCountedMinor + assetJournalCountedAtomic;
+  const naiveBothBooksAtomic = BigInt(balancesMinor) + usdRows.reduce((n, b) => n + totalOf(b), 0n);
+  const overlap = legacyCountedAgents.filter((a) => bridgedAgents.has(a));
+  if (overlap.length) {
+    add("bridge_double_count", "error", `Legacy agents counted in both books: ${overlap.join(", ")}.`, null);
+  }
+  const doubleCount: DoubleCountProof = {
+    rule: "Count a bridged legacy account from the asset journal only, and an unbridged legacy account from the legacy balance only. Never add the legacy balance of a bridged account to its asset-journal balance.",
+    bridgedAgents: [...bridgedAgents].sort(),
+    legacyCountedAgents: [...legacyCountedAgents].sort(),
+    legacyCountedMinor: legacyCountedMinor.toString(),
+    bridgedCountedAtomic: bridgedCountedAtomic.toString(),
+    assetJournalCountedAtomic: assetJournalCountedAtomic.toString(),
+    authoritativeUsdAtomic: authoritativeUsdAtomic.toString(),
+    naiveBothBooksAtomic: naiveBothBooksAtomic.toString(),
+    doubleCounted: overlap.length > 0,
+  };
+
+  // 5. Coverage: what the gateway owes in USD (one count per owner) against USD positions attributed to this
+  // organization. The configured minimum buffer is reported but is a provider-account rule; it is applied
+  // before a payout, not subtracted from an organization's slice here.
+  if (authoritativeUsdAtomic > BigInt(spendableProvider)) {
+    add("provider_liquidity_shortfall", "error", `Internal USD liabilities are ${authoritativeUsdAtomic} atomic units, but USD provider positions attributed to this organization provide ${spendableProvider} spendable minor units.`, null);
   }
 
   return {
@@ -290,9 +542,12 @@ export async function unifiedReconciliation(orgId: string): Promise<UnifiedRecon
       },
     },
     bridge,
+    bridgeRecords: bridgeRows.map(bridgeRecordOf),
+    doubleCount,
     liquidity: {
       bufferMinor: buffer, internalBalanceMinor: balancesMinor, spendableProviderMinor: spendableProvider,
-      note: "The minimum buffer is an explicit operator setting applied to provider-account payouts; no rate is inferred. Coverage above compares internal USD balances with this organization's attributed provider positions.",
+      authoritativeUsdAtomic: authoritativeUsdAtomic.toString(),
+      note: "The minimum buffer is an explicit operator setting applied to provider-account payouts; no rate is inferred. Coverage above compares the one-count USD liability (doubleCount.authoritativeUsdAtomic) with this organization's attributed provider positions.",
     },
     fees: {
       recordedMinor: feesRecorded,
