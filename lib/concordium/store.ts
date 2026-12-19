@@ -16,6 +16,7 @@ import { newId } from "../ids";
 import type { ConcordiumPaymentState } from "../db/schema";
 import type { SigningFacts, SigningGate } from "./authorization";
 import { readNetworkConfig } from "./config";
+import { postJournalEntry, ensureLedgerAccount } from "../accounting/journal";
 
 type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -295,8 +296,38 @@ export async function settleAuthority(paymentId: string, chainIds: string[], amo
     if (chainIds.length) {
       await tx.update(blocks).set({ reservedMinor: sql`${blocks.reservedMinor} - ${amountMinor}`, spentMinor: sql`${blocks.spentMinor} + ${amountMinor}` }).where(and(inArray(blocks.id, chainIds), eq(blocks.rootId, changed.rootId!)));
     }
+    // Stage 6: post the Concordium payment to the multi-asset journal when the payment is tied to an
+    // organization and the asset is a registered one. Only CCD is registered; PLTs and unknown assets are
+    // skipped here (the gateway authority books still record the reservation/spend). The posting is idempotent
+    // on (org, kind, ref), so a retried settlement returns the existing entry instead of duplicating it.
+    if (changed.orgId) {
+      const registryAssetId = concordiumRegistryAssetId(changed.network, changed.assetId);
+      if (registryAssetId) {
+        const amountAtomic = BigInt(changed.amountAtomic);
+        const outbound = await ensureLedgerAccount({ orgId: changed.orgId, code: `concordium:outbound:${registryAssetId}`, name: `Concordium outbound ${changed.assetSymbol}`, type: "clearing", assetId: registryAssetId }, tx);
+        const inbound = await ensureLedgerAccount({ orgId: changed.orgId, code: `concordium:inbound:${changed.assetSymbol}`, name: `Concordium inbound ${changed.assetSymbol}`, type: "clearing", assetId: registryAssetId }, tx);
+        await postJournalEntry({
+          orgId: changed.orgId,
+          kind: "transfer",
+          ref: `concordium:${changed.id}:settle`,
+          description: `Concordium payment ${changed.id} settled on ${changed.network}`,
+          postings: [
+            { accountId: outbound.id, assetId: registryAssetId, atomic: amountAtomic, memo: "Concordium outbound" },
+            { accountId: inbound.id, assetId: registryAssetId, atomic: -amountAtomic, memo: "Concordium inbound" },
+          ],
+          metadata: { paymentId: changed.id, transactionHash: changed.transactionHash, network: changed.network, assetId: changed.assetId, recipient: changed.recipient },
+        }, tx);
+      }
+    }
     return changed;
   });
+}
+
+/** Map a Concordium payment's (network, assetId) to a registered asset id, or null when not registered. */
+function concordiumRegistryAssetId(network: string, assetId: string): string | null {
+  if (assetId !== "ccd") return null;
+  if (network === "concordium-mainnet") return "native:CCD:concordium-mainnet";
+  return "native:CCD:concordium-testnet";
 }
 
 /**

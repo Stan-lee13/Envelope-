@@ -61,6 +61,8 @@ export class AssetError extends Error {
 const SOLANA_MAINNET = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 const BASE_MAINNET = "eip155:8453";
 const ETHEREUM_MAINNET = "eip155:1";
+const CONCORDIUM_TESTNET = "ccd:4221332d34e1694168c2a0c0b3fd0f27";
+const CONCORDIUM_MAINNET = "ccd:9dd9ca4d19e9393877d2c44b70f89acb";
 
 const USDC_SOLANA_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const USDT_SOLANA_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
@@ -155,6 +157,8 @@ export const ASSETS: readonly Asset[] = [
     chainId: SOLANA_MAINNET, mint: USDT_SOLANA_MINT, tokenStandard: "SPL", decimals: 6, issuer: "Tether",
   }),
   NATIVE({ symbol: "SOL", name: "Solana", network: "solana", chainId: SOLANA_MAINNET, decimals: 9 }),
+  NATIVE({ symbol: "CCD", name: "Concordium CCD on testnet", network: "concordium-testnet", chainId: CONCORDIUM_TESTNET, decimals: 6 }),
+  NATIVE({ symbol: "CCD", name: "Concordium CCD on mainnet", network: "concordium-mainnet", chainId: CONCORDIUM_MAINNET, decimals: 6 }),
 ];
 
 const BY_ID = new Map(ASSETS.map((a) => [a.id, a]));
