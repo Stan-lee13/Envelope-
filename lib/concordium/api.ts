@@ -577,3 +577,8 @@ export async function concordiumStatus(): Promise<Out> {
   const m = merchantConfig();
   return { body: { ...c, registryReader: Boolean(readConfig().registryUrl), merchant: { enabled: m.enabled, reason: m.reason } } };
 }
+
+/** Public, signed-only read of one Concordium payment by id, without organization scoping. */
+export async function paymentByIdPublic(id: string) {
+  return S.paymentByIdPublic(id);
+}

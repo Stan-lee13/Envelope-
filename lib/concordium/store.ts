@@ -306,7 +306,7 @@ export async function settleAuthority(paymentId: string, chainIds: string[], amo
         const amountAtomic = BigInt(changed.amountAtomic);
         const outbound = await ensureLedgerAccount({ orgId: changed.orgId, code: `concordium:outbound:${registryAssetId}`, name: `Concordium outbound ${changed.assetSymbol}`, type: "clearing", assetId: registryAssetId }, tx);
         const inbound = await ensureLedgerAccount({ orgId: changed.orgId, code: `concordium:inbound:${changed.assetSymbol}`, name: `Concordium inbound ${changed.assetSymbol}`, type: "clearing", assetId: registryAssetId }, tx);
-        await postJournalEntry({
+        const posted = await postJournalEntry({
           orgId: changed.orgId,
           kind: "transfer",
           ref: `concordium:${changed.id}:settle`,
@@ -317,6 +317,7 @@ export async function settleAuthority(paymentId: string, chainIds: string[], amo
           ],
           metadata: { paymentId: changed.id, transactionHash: changed.transactionHash, network: changed.network, assetId: changed.assetId, recipient: changed.recipient },
         }, tx);
+        await tx.update(concordiumPayments).set({ settlementEntryId: posted.entry.id }).where(eq(concordiumPayments.id, changed.id));
       }
     }
     return changed;
@@ -386,6 +387,11 @@ export async function paymentByIntentHash(hash: string) {
 }
 
 export async function paymentById(id: string) {
+  return getDb().query.concordiumPayments.findFirst({ where: eq(concordiumPayments.id, id) });
+}
+
+/** Public, signed-only read of one Concordium payment by id, without organization scoping. */
+export async function paymentByIdPublic(id: string) {
   return getDb().query.concordiumPayments.findFirst({ where: eq(concordiumPayments.id, id) });
 }
 

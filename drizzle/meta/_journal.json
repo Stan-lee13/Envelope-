@@ -183,6 +183,13 @@
       "when": 1800000000000,
       "tag": "0025_concordium_assets",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1810000000000,
+      "tag": "0026_concordium_settlement_entry",
+      "breakpoints": true
     }
   ]
 }

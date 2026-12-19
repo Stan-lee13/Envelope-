@@ -828,6 +828,8 @@ export const concordiumPayments = pgTable("concordium_payments", {
   facilitator: text("facilitator"),
   finality: text("finality"),
   receipt: jsonb("receipt").$type<Record<string, unknown>>(),
+  /** Journal entry id posted when this payment settled (Concordium → multi-asset journal). Null when not posted. */
+  settlementEntryId: bigint("settlement_entry_id", { mode: "number" }),
   problems: jsonb("problems").$type<Array<{ code: string; detail: string }>>().notNull().default([]),
   createdAt: ts("created_at").notNull().defaultNow(),
   submittedAt: ts("submitted_at"),

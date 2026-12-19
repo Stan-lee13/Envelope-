@@ -10,7 +10,7 @@
  * Requirements: an id is deterministic from the operation id (never random), a missing link is null or empty
  * (never invented), and the public projection removes provider references and internal journal ids.
  */
-import type { ConversionRow, Root, Spend } from "../db/schema";
+import type { ConcordiumPayment, ConversionRow, Root, Spend } from "../db/schema";
 
 export const TRANSACTION_ID_VERSION = "envelope-transaction/1" as const;
 
@@ -19,7 +19,7 @@ export type TransactionIdentity = {
   v: typeof TRANSACTION_ID_VERSION;
   /** Deterministic: `payment:<spendId>` or `conversion:<conversionId>`. */
   id: string;
-  kind: "payment" | "conversion";
+  kind: "payment" | "conversion" | "concordium";
   orgId: string | null;
   authority: {
     rootId: string | null;
@@ -94,6 +94,27 @@ export function conversionTransactionIdentity(c: Pick<ConversionRow,
 }
 
 /** What an unauthenticated or cross-organization caller may see: references and authority ids, no provider or internal accounting ids. */
+export function concordiumTransactionIdentity(p: Pick<ConcordiumPayment,
+  "id" | "orgId" | "rootId" | "leafId" | "chainIds" | "network" | "assetId" | "transactionHash" | "settlementEntryId" | "receipt" | "recipient" | "direction"
+>): TransactionIdentity {
+  const externalRefs: TransactionProviderRef[] = [];
+  if (p.transactionHash) externalRefs.push({ kind: "transaction", id: p.transactionHash });
+  const journalEntryIds: number[] = [];
+  if (typeof p.settlementEntryId === "number") journalEntryIds.push(p.settlementEntryId);
+  return {
+    v: TRANSACTION_ID_VERSION,
+    id: `concordium:${p.id}`,
+    kind: "concordium",
+    orgId: p.orgId ?? null,
+    authority: { rootId: p.rootId ?? null, spendId: null, chainIds: [...(p.chainIds ?? [])], authorizedBy: null },
+    owner: { kind: p.direction === "buyer" ? "agent" : null, id: p.leafId ?? null },
+    provider: { rail: p.network, externalRefs },
+    accounting: { journalEntryIds },
+    receipt: receiptMeta(p.receipt),
+    proofPath: `/api/proof/concordium/${encodeURIComponent(p.id)}`,
+  };
+}
+
 export function publicTransactionIdentity(tx: TransactionIdentity): TransactionIdentity {
   return {
     v: tx.v,

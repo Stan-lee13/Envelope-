@@ -24,7 +24,7 @@ import { REASON_TEXT } from "../reasons";
 import { demoEnabled, policyFor } from "./route-policy";
 import * as CC from "../concordium/api";
 import * as CV from "../conversion";
-import { conversionTransactionIdentity, publicTransactionIdentity } from "../accounting/transaction";
+import { concordiumTransactionIdentity, conversionTransactionIdentity, publicTransactionIdentity } from "../accounting/transaction";
 import * as ACC from "../accounting/bridge";
 import { listAssets } from "../assets";
 
@@ -239,6 +239,13 @@ export const handlers: Record<string, Handler> = {
     const receiptValid = conversion.receipt ? await CV.verifyConversionReceipt(conversion.receipt) : null;
     const tx = conversionTransactionIdentity(conversion);
     return { body: { scope: "public", conversion: { id: conversion.id, state: conversion.state, provider: conversion.provider, providerRef: conversion.providerRef, fromAssetId: conversion.fromAssetId, toAssetId: conversion.toAssetId, createdAt: conversion.createdAt, expiresAt: conversion.expiresAt }, transaction: publicTransactionIdentity(tx), receipt: conversion.receipt ?? null, receiptValid, provider: CV.describeConversionProviders().find((p) => p.id === conversion.provider) ?? null } };
+  },
+
+  "GET /api/proof/concordium/:id": async ({ params }) => {
+    const payment = await CC.paymentByIdPublic(params.id!);
+    if (!payment) return { status: 404, body: { error: "No such Concordium payment." } };
+    const tx = concordiumTransactionIdentity(payment);
+    return { body: { scope: "public", payment: { id: payment.id, direction: payment.direction, status: payment.status, network: payment.network, asset: { id: payment.assetId, symbol: payment.assetSymbol, decimals: payment.decimals }, amountAtomic: payment.amountAtomic, transaction: payment.transactionHash, finality: payment.finality, createdAt: payment.createdAt, finalizedAt: payment.finalizedAt }, transaction: publicTransactionIdentity(tx), receipt: payment.receipt ?? null } };
   },
 
   "GET /api/agents": async () => ({ body: { agents: await G.recentAgents(12) } }),
