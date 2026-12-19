@@ -74,4 +74,23 @@ d("concordium journal posting (real Postgres)", async () => {
     const second = await S.settleAuthority(id, [], 25, { transactionHash: "0xtx2", payer: null, finality: "FINAL", receipt: {} });
     expect(second).toBeNull();
   });
+
+  it("settles without prior funding (on-demand funding)", async () => {
+    const db = getDb();
+    const orgId = "org_uf_" + Math.random().toString(36).slice(2, 8);
+    await db.insert(schema.organizations).values({ id: orgId, name: "UF org" });
+    const id = "ccp_uf_" + Math.random().toString(36).slice(2, 10);
+    await db.insert(schema.concordiumPayments).values({
+      id, direction: "buyer", orgId, network: "concordium-testnet",
+      assetId: "ccd", assetSymbol: "CCD", decimals: 6, amountAtomic: "250000", amountMinor: 25,
+      recipient: "4recipient", resource: "/r", requirements: { scheme: "exact" },
+      requirementsHash: "rh", intentHash: "ih_" + id, status: "RESERVED",
+      problems: [], agentKey: null,
+    });
+    const changed = await S.settleAuthority(id, [], 25, {
+      transactionHash: "0xtx", payer: "4payer", finality: "FINAL", receipt: {},
+    });
+    expect(changed).not.toBeNull();
+    expect(changed!.status).toBe("FINALIZED");
+  });
 });

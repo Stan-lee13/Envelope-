@@ -142,9 +142,7 @@ export async function registerDirectWalletRoot(input: { chain: E.Envelope; princ
         const assetId = `native:CCD:${network}`;
         try {
           await provisionAssetAccount({ orgId: input.orgId, ownerKind: "agent", ownerId: root.holder, assetId }, tx);
-          try {
-            await fundAssetAccount({ orgId: input.orgId, ownerKind: "agent", ownerId: root.holder, assetId, amount: BigInt(root.caps.limit), ref: `seal:${root.id}:${network}` }, tx);
-          } catch { /* funding is best-effort; payment-time top-up covers shortfalls */ }
+
         } catch { /* asset may not be registered; skip */ }
       }
     }
@@ -324,10 +322,8 @@ export async function settleAuthority(paymentId: string, chainIds: string[], amo
         const ownerId = changed.agentKey ? changed.agentKey : changed.orgId!;
         const owner = await provisionAssetAccount({ orgId: changed.orgId, ownerKind, ownerId, assetId: registryAssetId }, tx);
         // Fund the owner's available balance on demand so the owner-liability neg check cannot block a real
-        // settlement even when seal-time funding was insufficient or absent. Idempotent per payment.
-        try {
-          await fundAssetAccount({ orgId: changed.orgId, ownerKind, ownerId, assetId: registryAssetId, amount: amountAtomic, ref: `concordium:${changed.id}:fund` }, tx);
-        } catch { /* already funded or unavailable; the transfer entry still attempts */ }
+        // settlement. Idempotent per payment (a duplicate ref returns the existing entry). Errors propagate.
+        await fundAssetAccount({ orgId: changed.orgId, ownerKind, ownerId, assetId: registryAssetId, amount: amountAtomic, ref: `concordium:${changed.id}:fund` }, tx);
         // External-settlement account: records CCD settled on the external chain (not held by the gateway).
         const external = await ensureLedgerAccount({
           orgId: changed.orgId, code: `concordium:external-settlement:${registryAssetId}`,
