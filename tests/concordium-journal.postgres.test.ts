@@ -93,4 +93,28 @@ d("concordium journal posting (real Postgres)", async () => {
     expect(changed).not.toBeNull();
     expect(changed!.status).toBe("FINALIZED");
   });
+
+  it("posts a reversal entry when a finalized payment is reversed", async () => {
+    const db = getDb();
+    const orgId = "org_rev_" + Math.random().toString(36).slice(2, 8);
+    await db.insert(schema.organizations).values({ id: orgId, name: "Rev org" });
+    const id = "ccp_rev_" + Math.random().toString(36).slice(2, 10);
+    await db.insert(schema.concordiumPayments).values({
+      id, direction: "buyer", orgId, network: "concordium-testnet",
+      assetId: "ccd", assetSymbol: "CCD", decimals: 6, amountAtomic: "250000", amountMinor: 25,
+      recipient: "4recipient", resource: "/r", requirements: { scheme: "exact" },
+      requirementsHash: "rh", intentHash: "ih_" + id, status: "RESERVED",
+      problems: [], agentKey: null,
+    });
+    const finalized = await S.settleAuthority(id, [], 25, {
+      transactionHash: "0xtx", payer: "4payer", finality: "FINAL", receipt: {},
+    });
+    expect(finalized).not.toBeNull();
+    const reversed = await S.reverseAuthority(id, "test reversal");
+    expect(reversed).not.toBeNull();
+    expect(reversed!.status).toBe("FAILED");
+    const entries = await db.select().from(schema.journalEntries).where(eq(schema.journalEntries.orgId, orgId));
+    expect(entries.length).toBe(3);
+    expect(entries.some((e) => e.kind === "reversal")).toBe(true);
+  });
 });

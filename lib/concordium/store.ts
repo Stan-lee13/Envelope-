@@ -16,7 +16,7 @@ import { newId } from "../ids";
 import type { ConcordiumPaymentState } from "../db/schema";
 import type { SigningFacts, SigningGate } from "./authorization";
 import { readNetworkConfig } from "./config";
-import { postJournalEntry, ensureLedgerAccount, provisionAssetAccount, fundAssetAccount } from "../accounting/journal";
+import { postJournalEntry, ensureLedgerAccount, provisionAssetAccount, fundAssetAccount, reverseJournalEntry } from "../accounting/journal";
 
 type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -291,6 +291,26 @@ export async function releaseAuthority(
     if (chainIds.length) {
       await tx.update(blocks).set({ reservedMinor: sql`${blocks.reservedMinor} - ${amountMinor}` }).where(and(inArray(blocks.id, chainIds), eq(blocks.rootId, changed.rootId!)));
     }
+    return changed;
+  });
+}
+
+/**
+ * Reverse a finalized Concordium settlement: post a reversal journal entry (when one was posted) so the books
+ * do not stay unbalanced, and move the payment to FAILED. Returns null when the payment is not finalized or has
+ * no recorded settlement entry to reverse.
+ */
+export async function reverseAuthority(paymentId: string, reason?: string) {
+  const db = getDb();
+  return db.transaction(async (tx) => {
+    const payment = await lockPaymentRoot(tx, paymentId);
+    if (!payment || payment.status !== "FINALIZED" || !payment.settlementEntryId || !payment.orgId) return null;
+    const [changed] = await tx.update(concordiumPayments).set({ status: "FAILED", problems: [{ code: "REVERSED", detail: reason ?? "Settlement reversed." }] }).where(and(
+      eq(concordiumPayments.id, paymentId),
+      eq(concordiumPayments.status, "FINALIZED"),
+    )).returning();
+    if (!changed) return null;
+    await reverseJournalEntry({ orgId: payment.orgId, entryId: payment.settlementEntryId, ref: `concordium:${payment.id}:reverse`, reason: reason ?? "Reversal of Concordium settlement" }, tx);
     return changed;
   });
 }
