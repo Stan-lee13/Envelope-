@@ -1068,6 +1068,28 @@ export const conversions = pgTable("conversions", {
   index("conversions_provider_ref").on(t.orgId, t.provider, t.providerRef),
 ]);
 
+/** Two-person exception review for a conversion stuck IN_DOUBT or REVIEW_REQUIRED. Approval releases only the reserve. */
+export const conversionReviews = pgTable("conversion_reviews", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id),
+  conversionId: text("conversion_id").notNull().references(() => conversions.id),
+  action: text("action", { enum: ["RELEASE"] }).notNull(),
+  status: text("status", { enum: ["PROPOSED", "REJECTED", "EXECUTED"] }).notNull(),
+  reason: text("reason").notNull(),
+  evidence: text("evidence").notNull(),
+  proposedBy: text("proposed_by").notNull(),
+  proposedAt: ts("proposed_at").notNull(),
+  decidedBy: text("decided_by"),
+  decidedAt: ts("decided_at"),
+  decisionNote: text("decision_note"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("conversion_reviews_one_open").on(t.orgId, t.conversionId).where(sql`status = 'PROPOSED'`),
+  index("conversion_reviews_org_status").on(t.orgId, t.status),
+  index("conversion_reviews_conversion").on(t.orgId, t.conversionId),
+]);
+
 /** Append-only audit trail of conversion transitions and provider observations. */
 export const conversionEvents = pgTable("conversion_events", {
   id: bigserial("id", { mode: "number" }).primaryKey(),
@@ -1113,6 +1135,7 @@ export type JournalPosting = typeof journalPostings.$inferSelect;
 export type ConversionQuoteRow = typeof conversionQuotes.$inferSelect;
 export type ConversionRow = typeof conversions.$inferSelect;
 export type ConversionEventRow = typeof conversionEvents.$inferSelect;
+export type ConversionReviewRow = typeof conversionReviews.$inferSelect;
 export type ConcordiumIdentity = typeof concordiumIdentities.$inferSelect;
 export type ConcordiumWalletBinding = typeof concordiumWalletBindings.$inferSelect;
 export type ConcordiumPayment = typeof concordiumPayments.$inferSelect;

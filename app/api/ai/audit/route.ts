@@ -2,6 +2,7 @@ import { auditorModelTools, auditorOpening } from "@/lib/ai/auditor";
 import { sanitizeTurns } from "@/lib/ai/mission";
 import { allow, chat, modelConfig, type ChatMessage } from "@/lib/ai/model";
 import { clientIp, json, sameOrigin } from "@/lib/http";
+import { demoEnabled } from "@/lib/api/route-policy";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -13,6 +14,7 @@ export const maxDuration = 60;
  * proposals: there is no tool here that moves money.
  */
 export async function POST(req: Request) {
+  if (!demoEnabled()) return json({ error: "This demo endpoint is not available in production." }, 404);
   if (!sameOrigin(req)) return json({ error: "Cross-origin request refused." }, 403);
   const cfg = modelConfig(req);
   if (!cfg) return json({ error: "No model is connected to this copy. The audit runs by its fixed procedure instead." }, 503);

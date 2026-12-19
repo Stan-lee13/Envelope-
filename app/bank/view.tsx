@@ -12,7 +12,7 @@ type Books = {
   accounts: Array<{ agent: string; account: string; label: string; owner: string; mode: "settle" | "hold"; balanceMinor: number; frozen: boolean; perPaymentMinor: number | null }>;
   totals: { accounts: number; holding: number; balancesMinor: number; capturedInMinor: number; paidOutMinor: number; refundedMinor: number; bookTransfers: number; bookTransferredMinor: number };
   checks: Array<{ name: string; ok: boolean }>;
-  reserves: { owed: { balancesMinor: number; refundsDueMinor: number; totalMinor: number; atPayPalsTimeMinor: number }; paypal: { availableMinor: number; asOf: string | null } | null; covered: boolean | null; surplusMinor: number | null };
+  reserves?: { owed: { balancesMinor: number; refundsDueMinor: number; totalMinor: number; atPayPalsTimeMinor: number }; paypal: { availableMinor: number; asOf: string | null } | null; covered: boolean | null; surplusMinor: number | null };
 };
 type Statement = { paypalLines: number; ours: number; listed: number; differs: number; notListedYet: number; otherActivity: number; ok: boolean; from: string; position: { inMinor: number; outMinor: number; refundedMinor: number; feesMinor: number; netMinor: number }; matches: Array<{ paypalId: string; what: string; spend: string; amountMinor: number; listedMinor: number | null; feeMinor: number | null; returned: boolean; verdict: string }> };
 const hm = (iso: string) => `${new Date(iso).toISOString().slice(11, 16)} UTC`;
@@ -85,20 +85,27 @@ export function BankView() {
             <p className="mono mt-4 border-t border-dashed border-ink pt-3 text-[.72rem] leading-relaxed text-ink-2">{usd(t.capturedInMinor)} in − {usd(t.paidOutMinor)} out{t.refundedMinor > 0 ? ` − ${usd(t.refundedMinor)} refunded` : ""} = {usd(t.balancesMinor)} held</p>
           </section>
 
-          <section className="sheet sheet-lift relative p-5 sm:p-6" data-testid="bank-reserves">
-            <Stamp tone={d.reserves.covered === null ? "grey" : d.reserves.covered ? "blue" : "red"} className="absolute -top-3.5 right-4">{d.reserves.covered === null ? "PayPal not asked" : d.reserves.covered ? "Covered at PayPal" : "Not covered"}</Stamp>
-            <p className="label">Is the money really there?</p>
-            <dl className="mt-4 space-y-2 text-[.92rem]">
-              <div className="leader"><dt>Owed to agents</dt><i /><dd className="money">{usd(d.reserves.owed.balancesMinor)}</dd></div>
-              {d.reserves.owed.refundsDueMinor > 0 && <div className="leader"><dt>Refunds due to owners</dt><i /><dd className="money">{usd(d.reserves.owed.refundsDueMinor)}</dd></div>}
-              <div className="leader"><dt>PayPal says the account holds</dt><i /><dd className="money text-blue">{d.reserves.paypal ? usd(d.reserves.paypal.availableMinor) : "—"}</dd></div>
-            </dl>
-            <p className="mt-3 text-xs leading-relaxed text-ink-2">
-              {d.reserves.paypal
-                ? <>The second figure is not ours: it is the balance PayPal&rsquo;s Reporting API gives for the gateway&rsquo;s account{d.reserves.paypal.asOf ? `, as of ${hm(d.reserves.paypal.asOf)}` : ""}. It is compared with what was owed at that same moment ({usd(d.reserves.owed.atPayPalsTimeMinor)}), taken from the ledger.{d.mode === "sandbox" ? " On the sandbox this account also holds test money from earlier runs, so it covers many times over." : ""}</>
-                : "PayPal could not be asked for the account's balance just now."}
-            </p>
-          </section>
+          {d.reserves ? (
+            <section className="sheet sheet-lift relative p-5 sm:p-6" data-testid="bank-reserves">
+              <Stamp tone={d.reserves.covered === null ? "grey" : d.reserves.covered ? "blue" : "red"} className="absolute -top-3.5 right-4">{d.reserves.covered === null ? "PayPal not asked" : d.reserves.covered ? "Covered at PayPal" : "Not covered"}</Stamp>
+              <p className="label">Is the money really there? (deployment account)</p>
+              <dl className="mt-4 space-y-2 text-[.92rem]">
+                <div className="leader"><dt>Owed to agents</dt><i /><dd className="money">{usd(d.reserves.owed.balancesMinor)}</dd></div>
+                {d.reserves.owed.refundsDueMinor > 0 && <div className="leader"><dt>Refunds due to owners</dt><i /><dd className="money">{usd(d.reserves.owed.refundsDueMinor)}</dd></div>}
+                <div className="leader"><dt>PayPal says the account holds</dt><i /><dd className="money text-blue">{d.reserves.paypal ? usd(d.reserves.paypal.availableMinor) : "—"}</dd></div>
+              </dl>
+              <p className="mt-3 text-xs leading-relaxed text-ink-2">
+                {d.reserves.paypal
+                  ? <>The second figure is not ours: it is the balance PayPal&rsquo;s Reporting API gives for the gateway&rsquo;s account{d.reserves.paypal.asOf ? `, as of ${hm(d.reserves.paypal.asOf)}` : ""}. It is compared with what was owed at that same moment ({usd(d.reserves.owed.atPayPalsTimeMinor)}), taken from the ledger.{d.mode === "sandbox" ? " On the sandbox this account also holds test money from earlier runs, so it covers many times over." : ""}</>
+                  : "PayPal could not be asked for the account's balance just now."}
+              </p>
+            </section>
+          ) : (
+            <section className="sheet p-5 sm:p-6" data-testid="bank-reserves-scoped">
+              <p className="label">Deployment-level figures are hidden</p>
+              <p className="mt-3 text-xs leading-relaxed text-ink-2">These books show only your organization. The provider account holds every organization&rsquo;s money (an omnibus account), so its balance and statement are operator-level reporting and are available only with the operator credential.</p>
+            </section>
+          )}
 
           <section className="sheet scroll-mt-6 p-5 sm:p-6" data-testid="bank-statement" id="statement">
             <div className="flex flex-wrap items-center justify-between gap-3">

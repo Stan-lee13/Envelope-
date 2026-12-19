@@ -38,6 +38,14 @@ export const PERMISSIONS = [
 
   "api_key.read",
   "api_key.manage",
+
+  "conversion.read",
+  "conversion.quote",
+  "conversion.authorize",
+  "conversion.execute",
+  "conversion.readback",
+  "conversion.review.propose",
+  "conversion.review.approve",
 ] as const;
 
 export type Permission = (typeof PERMISSIONS)[number];
@@ -68,6 +76,8 @@ const GRANTS: Record<Role, readonly Permission[]> = {
     "statement.read",
     "audit.read", "audit.export",
     "api_key.read", "api_key.manage",
+    "conversion.read", "conversion.quote", "conversion.authorize", "conversion.execute", "conversion.readback",
+    "conversion.review.propose",
   ],
   finance: [
     "org.read",
@@ -76,6 +86,8 @@ const GRANTS: Record<Role, readonly Permission[]> = {
     "payment.read", "payment.initiate", "refund.issue",
     "payout.recover",
     "statement.read", "audit.read",
+    "conversion.read", "conversion.quote", "conversion.authorize", "conversion.execute", "conversion.readback",
+    "conversion.review.propose",
   ],
   approver: [
     "org.read",
@@ -83,6 +95,7 @@ const GRANTS: Record<Role, readonly Permission[]> = {
     "payment.read",
     "payout.recover.approve",
     "statement.read", "audit.read",
+    "conversion.read", "conversion.review.approve",
   ],
   auditor: [
     "org.read",
@@ -92,12 +105,14 @@ const GRANTS: Record<Role, readonly Permission[]> = {
     "payment.read",
     "statement.read",
     "audit.read", "audit.export",
+    "conversion.read",
   ],
   developer: [
     "org.read",
     "envelope.read",
     "payment.read",
     "api_key.read",
+    "conversion.read",
   ],
 };
 
@@ -115,6 +130,8 @@ export const MONEY_PERMISSIONS: ReadonlySet<Permission> = new Set<Permission>([
   "envelope.seal", "envelope.revoke", "budget.manage",
   "payment.initiate", "refund.issue",
   "payout.recover", "payout.recover.approve",
+  "conversion.authorize", "conversion.execute", "conversion.readback",
+  "conversion.review.approve",
 ]);
 
 export const isPermission = (x: unknown): x is Permission => typeof x === "string" && (PERMISSIONS as readonly string[]).includes(x);

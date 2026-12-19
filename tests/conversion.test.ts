@@ -31,10 +31,10 @@ d("provider-neutral conversion domain (real PostgreSQL)", async () => {
 
   beforeEach(async () => {
     now = new Date("2026-12-18T12:00:00.000Z");
-    await getDb().execute(sql`truncate table conversion_events, conversions, conversion_quotes, journal_postings, journal_entries, asset_balances, ledger_accounts restart identity cascade`);
+    await getDb().execute(sql`truncate table conversion_reviews, conversion_events, conversions, conversion_quotes, journal_postings, journal_entries, asset_balances, ledger_accounts restart identity cascade`);
   });
   afterAll(async () => {
-    await getDb().execute(sql`truncate table conversion_events, conversions, conversion_quotes, journal_postings, journal_entries, asset_balances, ledger_accounts restart identity cascade`);
+    await getDb().execute(sql`truncate table conversion_reviews, conversion_events, conversions, conversion_quotes, journal_postings, journal_entries, asset_balances, ledger_accounts restart identity cascade`);
     for (const id of orgs) await getDb().delete(schema.organizations).where(eq(schema.organizations.id, id)).catch(() => undefined);
   });
 
@@ -434,24 +434,111 @@ d("provider-neutral conversion domain (real PostgreSQL)", async () => {
     expect((await A.reconcileAssetJournal(o)).ok).toBe(true);
   });
 
+  it("production refuses a non-live provider at authorize and reserve, before any state or funds change", async () => {
+    const o = await org();
+    const provider = mock();
+    await funded(o);
+    const q = await quoted(provider, o);
+    const env = process.env as Record<string, string | undefined>;
+    const previous = env.NODE_ENV;
+    env.NODE_ENV = "production";
+    try {
+      await expect(C.authorizeConversion({
+        orgId: o, quoteId: q.quote.id, ref: "prod-blocked-auth", owner: { ownerKind: "agent", ownerId: "agent-a" },
+        expectedQuoteFingerprint: q.quote.fingerprint,
+      }, { provider, now: clock })).rejects.toMatchObject({ code: "LIVE_PROVIDER_REQUIRED", status: 503 });
+      expect((await C.conversionById(o, q.conversion.id))?.state).toBe("QUOTED");
+    } finally { env.NODE_ENV = previous; }
+    const auth = await C.authorizeConversion({
+      orgId: o, quoteId: q.quote.id, ref: "prod-blocked-auth", owner: { ownerKind: "agent", ownerId: "agent-a" },
+      expectedQuoteFingerprint: q.quote.fingerprint,
+    }, { provider, now: clock });
+    env.NODE_ENV = "production";
+    try {
+      await expect(C.reserveConversion({ orgId: o, conversionId: auth.id }, { provider, now: clock })).rejects.toMatchObject({ code: "LIVE_PROVIDER_REQUIRED", status: 503 });
+      expect((await C.conversionById(o, auth.id))?.state).toBe("AUTHORIZED");
+      expect(await reservedBal(o, "agent-a", "fiat:NGN")).toBe("0");
+    } finally { env.NODE_ENV = previous; }
+  });
+
+  it("reviews a stuck reservation with two different people and releases only the reserve", async () => {
+    const o = await org();
+    const provider = mock();
+    await funded(o);
+    const { conv } = await reserved(provider, o);
+    provider.setScenario("timeout");
+    const stuck = await C.executeConversion({ orgId: o, conversionId: conv.id }, { provider, now: clock });
+    expect(stuck.state).toBe("IN_DOUBT");
+    expect(await reservedBal(o, "agent-a", "fiat:NGN")).toBe("150000");
+
+    const proposed = await C.proposeConversionReview({
+      orgId: o, conversionId: conv.id, action: "RELEASE", proposedBy: "user-a",
+      reason: "Provider confirmed no transfer was created.", evidence: "Provider ticket CASE-1234 shows the conversion was never accepted.",
+    }, { now: clock });
+    expect(proposed.status).toBe("PROPOSED");
+    await expect(C.proposeConversionReview({
+      orgId: o, conversionId: conv.id, action: "RELEASE", proposedBy: "user-b",
+      reason: "Second proposal should not be allowed.", evidence: "Another recorded evidence statement for this conversion.",
+    }, { now: clock })).rejects.toMatchObject({ code: "REVIEW_ALREADY_OPEN" });
+
+    // The proposer cannot approve their own proposal, whatever their role.
+    await expect(C.decideConversionReview({ orgId: o, reviewId: proposed.id, decision: "APPROVE", decidedBy: "user-a" }, { now: clock }))
+      .rejects.toMatchObject({ code: "SELF_APPROVAL", status: 403 });
+    expect(await reservedBal(o, "agent-a", "fiat:NGN")).toBe("150000");
+
+    const rejected = await C.decideConversionReview({ orgId: o, reviewId: proposed.id, decision: "REJECT", decidedBy: "user-b", note: "Need the provider case closed first." }, { now: clock });
+    expect(rejected.review.status).toBe("REJECTED");
+    expect(rejected.conversion.state).toBe("IN_DOUBT");
+    expect(await reservedBal(o, "agent-a", "fiat:NGN")).toBe("150000");
+
+    const second = await C.proposeConversionReview({
+      orgId: o, conversionId: conv.id, action: "RELEASE", proposedBy: "user-a",
+      reason: "Provider case is now closed with no transfer.", evidence: "Provider ticket CASE-1234 closed: conversion rejected, no funds moved.",
+    }, { now: clock });
+    const approved = await C.decideConversionReview({ orgId: o, reviewId: second.id, decision: "APPROVE", decidedBy: "user-b" }, { now: clock });
+    expect(approved.review.status).toBe("EXECUTED");
+    expect(approved.conversion.state).toBe("FAILED");
+    expect(approved.conversion.failureCode).toBe("RELEASED_BY_REVIEW");
+    expect(approved.conversion.releaseEntryId).toBeTruthy();
+    expect(await available(o, "agent-a", "fiat:NGN")).toBe("150000");
+    expect(await reservedBal(o, "agent-a", "fiat:NGN")).toBe("0");
+    await expect(C.decideConversionReview({ orgId: o, reviewId: second.id, decision: "APPROVE", decidedBy: "user-c" }, { now: clock }))
+      .rejects.toMatchObject({ code: "REVIEW_NOT_OPEN" });
+    const events = await C.conversionEventsFor(o, conv.id);
+    expect(events.map((e) => e.eventKey)).toEqual(expect.arrayContaining([`review-proposed:${proposed.id}`, `review-rejected:${proposed.id}`, `review-released:${second.id}`]));
+    expect((await A.reconcileAssetJournal(o)).ok).toBe(true);
+
+    // A settled conversion can never use the review release path.
+    await funded(o, "agent-settled");
+    provider.setScenario("instant_settle");
+    const { conv: conv2 } = await reserved(provider, o, "agent-settled");
+    const settled = await C.executeConversion({ orgId: o, conversionId: conv2.id }, { provider, now: clock });
+    expect(settled.state).toBe("SETTLED");
+    await expect(C.proposeConversionReview({
+      orgId: o, conversionId: conv2.id, action: "RELEASE", proposedBy: "user-a",
+      reason: "Attempt to release a settled conversion.", evidence: "This evidence should not be enough to release a settled conversion.",
+    }, { now: clock })).rejects.toMatchObject({ code: "NOT_RELEASABLE", status: 409 });
+  });
+
   it("scopes reads and writes to the organization and refuses duplicate references or cross-tenant execution", async () => {
     const [o1, o2] = await Promise.all([org(), org()]);
     const provider = mock();
     await funded(o1, "agent-a");
     const q = await quoted(provider, o1);
+    // Cross-tenant access is reported as not found, so a caller cannot probe another organization's ids.
     await expect(C.authorizeConversion({
       orgId: o2, quoteId: q.quote.id, ref: "steal", owner: { ownerKind: "agent", ownerId: "agent-a" },
-    }, { now: clock })).rejects.toMatchObject({ code: "WRONG_TENANT" });
+    }, { now: clock })).rejects.toMatchObject({ code: "QUOTE_NOT_FOUND", status: 404 });
     const conv = await C.authorizeConversion({
       orgId: o1, quoteId: q.quote.id, ref: "shared-ref", owner: { ownerKind: "agent", ownerId: "agent-a" },
     }, { now: clock });
     expect(await C.conversionById(o2, conv.id)).toBeNull();
     expect((await C.conversionsFor(o2))).toHaveLength(0);
-    await expect(C.reserveConversion({ orgId: o2, conversionId: conv.id }, { now: clock })).rejects.toMatchObject({ code: "WRONG_TENANT" });
-    await expect(C.readConversion({ orgId: o2, conversionId: conv.id }, { provider, now: clock })).rejects.toMatchObject({ code: "WRONG_TENANT" });
+    await expect(C.reserveConversion({ orgId: o2, conversionId: conv.id }, { now: clock })).rejects.toMatchObject({ code: "CONVERSION_NOT_FOUND", status: 404 });
+    await expect(C.readConversion({ orgId: o2, conversionId: conv.id }, { provider, now: clock })).rejects.toMatchObject({ code: "CONVERSION_NOT_FOUND", status: 404 });
     await C.reserveConversion({ orgId: o1, conversionId: conv.id }, { now: clock });
     provider.setScenario("reject");
-    await expect(C.executeConversion({ orgId: o2, conversionId: conv.id }, { provider, now: clock })).rejects.toMatchObject({ code: "WRONG_TENANT" });
+    await expect(C.executeConversion({ orgId: o2, conversionId: conv.id }, { provider, now: clock })).rejects.toMatchObject({ code: "CONVERSION_NOT_FOUND", status: 404 });
 
     // A second conversion cannot reuse the same organization reference.
     await funded(o1, "agent-b");

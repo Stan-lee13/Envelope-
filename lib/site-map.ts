@@ -12,6 +12,7 @@ export const SITE: Array<{ group: string; places: Place[] }> = [
   { group: "The money", places: [
     { href: "/treasury", name: "Treasury", does: "Every envelope and agent under your signature." },
     { href: "/bank", name: "Accounts", does: "What agents earned and hold, and the books." },
+    { href: "/conversions", name: "Conversions", does: "Quote, authorize, reserve and settle between assets." },
     { href: "/cards", name: "Cards", does: "Cards an agent issues to one merchant." },
   ] },
   { group: "The organization", places: [

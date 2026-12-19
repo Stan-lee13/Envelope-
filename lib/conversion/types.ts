@@ -108,6 +108,8 @@ export type ProviderReadResult =
   | { kind: "incomplete"; providerRef?: string; detail: string; providerStatus?: string }
   | { kind: "reversed"; reason?: string; providerStatus?: string }
   | { kind: "not_found" }
+  /** The provider could not be read (timeout, transport, auth, configuration): the outcome is unknown. */
+  | { kind: "unavailable"; code?: string; detail: string }
   | { kind: "timeout" };
 
 export type ConversionProviderCapabilities = {

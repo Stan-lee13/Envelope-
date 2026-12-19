@@ -17,6 +17,9 @@ import type { ConcordiumPaymentState } from "../db/schema";
 import type { SigningFacts, SigningGate } from "./authorization";
 import { readNetworkConfig } from "./config";
 
+type Db = ReturnType<typeof getDb>;
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
 // ---------------------------------------------------------------------------
 // Identity links
 // ---------------------------------------------------------------------------
@@ -138,52 +141,143 @@ export async function registerDirectWalletRoot(input: { chain: E.Envelope; princ
 export type ReservationResult = { ok: true; rootId: string; orgId: string | null } | { ok: false; reason: string; detail: string };
 
 /**
+ * The one authority budget lock. It MUST match `lockRoot` in lib/gateway/service.ts exactly: PayPal and
+ * Concordium both mutate `blocks.reserved_minor`/`spent_minor` on the same rows, so they must serialise on the
+ * same advisory lock key (hashtextextended('envelope-root|' || rootId, 0)) or a concurrent PayPal capture and
+ * Concordium reservation can both pass the budget check and overspend one root.
+ */
+const lockAuthority = (tx: Tx, rootId: string) =>
+  tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`envelope-root|${rootId}`}, 0))`);
+
+type ReservationInput = { rootId: string; chainIds: string[]; amountMinor: number; currency: string };
+
+/** Validate the authority tree and move every ancestor's reserved budget, inside the caller's transaction. */
+async function reserveInTx(tx: Tx, input: ReservationInput): Promise<ReservationResult> {
+  await lockAuthority(tx, input.rootId);
+  if (!Number.isSafeInteger(input.amountMinor) || input.amountMinor <= 0) {
+    return { ok: false, reason: "MALFORMED", detail: "the amount must be a positive whole number of minor units" };
+  }
+  if (!Array.isArray(input.chainIds) || input.chainIds.length === 0 || new Set(input.chainIds).size !== input.chainIds.length) {
+    return { ok: false, reason: "MALFORMED", detail: "the chain must name each block once" };
+  }
+  if (input.chainIds[0] !== input.rootId) {
+    return { ok: false, reason: "WRONG_ROOT", detail: "the chain must start at the root envelope it spends from" };
+  }
+  const root = await tx.query.roots.findFirst({ where: eq(roots.id, input.rootId) });
+  if (!root) return { ok: false, reason: "UNKNOWN_ROOT", detail: "this root envelope was never sealed with the gateway" };
+  if (root.fundingMode !== "direct-wallet") return { ok: false, reason: "WRONG_FUNDING_MODE", detail: "this envelope is backed by a provider hold; pay it through the PayPal path" };
+  if (root.status !== "ACTIVE") return { ok: false, reason: "REVOKED", detail: "the root envelope was closed by its owner" };
+  // Every block must belong to THIS root. Blocks from another root are never borrowed.
+  const rows = await tx.select().from(blocks).where(and(inArray(blocks.id, input.chainIds), eq(blocks.rootId, input.rootId)));
+  if (rows.length !== input.chainIds.length) return { ok: false, reason: "CHAIN_NOT_ON_RECORD", detail: "a block in this chain is not recorded under this root envelope" };
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const now = Date.now();
+  for (let i = 0; i < input.chainIds.length; i++) {
+    const id = input.chainIds[i]!;
+    const row = byId.get(id)!;
+    // The chain must be a real delegation path: root has no parent, every child names the block before it.
+    if (i === 0 && row.parentId !== null) return { ok: false, reason: "INVALID_CHAIN", detail: "the root block names a parent" };
+    if (i > 0 && row.parentId !== input.chainIds[i - 1]) return { ok: false, reason: "INVALID_CHAIN", detail: "a block in this chain does not descend from the block before it" };
+    if (row.revokedAt) return { ok: false, reason: "REVOKED", detail: `${row.holderLabel}'s envelope was revoked` };
+    if (row.caps.currency !== input.currency) return { ok: false, reason: "WRONG_CURRENCY", detail: `this envelope is in ${row.caps.currency}, not ${input.currency}` };
+    if (Date.parse(row.caps.notAfter) <= now) return { ok: false, reason: "EXPIRED", detail: `${row.holderLabel}'s envelope expired on ${row.caps.notAfter}` };
+    const left = row.caps.limit - row.spentMinor - row.reservedMinor;
+    if (input.amountMinor > left) return { ok: false, reason: "OVER_ENVELOPE_LIMIT", detail: `${row.holderLabel} has ${left} minor units left of ${row.caps.limit}` };
+  }
+  const updated = await tx.update(blocks)
+    .set({ reservedMinor: sql`${blocks.reservedMinor} + ${input.amountMinor}` })
+    .where(and(
+      inArray(blocks.id, input.chainIds),
+      eq(blocks.rootId, input.rootId),
+      isNull(blocks.revokedAt),
+      sql`${blocks.spentMinor} + ${blocks.reservedMinor} + ${input.amountMinor} <= (${blocks.caps} ->> 'limit')::bigint`,
+    ))
+    .returning({ id: blocks.id });
+  if (updated.length !== input.chainIds.length) throw new Error("reservation raced another payment; nothing was reserved");
+  return { ok: true, rootId: root.id, orgId: root.orgId };
+}
+
+/**
  * Reserve the amount at every ancestor before anything is signed.
  *
  * The UPDATE carries the room condition as well as the read, so a concurrent reservation that gets in first makes
  * this one update fewer rows. Fewer rows than blocks means the transaction rolls back: no partial reservation.
  */
-export async function reserveAuthority(input: { rootId: string; chainIds: string[]; amountMinor: number; currency: string }): Promise<ReservationResult> {
-  const db = getDb();
-  return db.transaction(async (tx): Promise<ReservationResult> => {
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${input.rootId}))`);
-    const root = await tx.query.roots.findFirst({ where: eq(roots.id, input.rootId) });
-    if (!root) return { ok: false, reason: "UNKNOWN_ROOT", detail: "this root envelope was never sealed with the gateway" };
-    if (root.fundingMode !== "direct-wallet") return { ok: false, reason: "WRONG_FUNDING_MODE", detail: "this envelope is backed by a provider hold; pay it through the PayPal path" };
-    if (root.status !== "ACTIVE") return { ok: false, reason: "REVOKED", detail: "the root envelope was closed by its owner" };
-    const rows = await tx.select().from(blocks).where(inArray(blocks.id, input.chainIds));
-    if (rows.length !== input.chainIds.length) return { ok: false, reason: "CHAIN_NOT_ON_RECORD", detail: "a block in this chain has not been announced to the gateway" };
-    const byId = new Map(rows.map((r) => [r.id, r]));
-    for (const id of input.chainIds) {
-      const row = byId.get(id)!;
-      if (row.revokedAt) return { ok: false, reason: "REVOKED", detail: `${row.holderLabel}'s envelope was revoked` };
-      if (row.caps.currency !== input.currency) return { ok: false, reason: "WRONG_CURRENCY", detail: `this envelope is in ${row.caps.currency}, not ${input.currency}` };
-      const left = row.caps.limit - row.spentMinor - row.reservedMinor;
-      if (input.amountMinor > left) return { ok: false, reason: "OVER_ENVELOPE_LIMIT", detail: `${row.holderLabel} has ${left} minor units left of ${row.caps.limit}` };
-    }
-    const updated = await tx.update(blocks)
-      .set({ reservedMinor: sql`${blocks.reservedMinor} + ${input.amountMinor}` })
-      .where(and(
-        inArray(blocks.id, input.chainIds),
-        isNull(blocks.revokedAt),
-        sql`${blocks.spentMinor} + ${blocks.reservedMinor} + ${input.amountMinor} <= (${blocks.caps} ->> 'limit')::bigint`,
-      ))
-      .returning({ id: blocks.id });
-    if (updated.length !== input.chainIds.length) throw new Error("reservation raced another payment; nothing was reserved");
-    return { ok: true, rootId: root.id, orgId: root.orgId };
-  });
+export async function reserveAuthority(input: ReservationInput): Promise<ReservationResult> {
+  return getDb().transaction(async (tx) => reserveInTx(tx, input));
 }
 
-/** A verified failure releases the reservation exactly once; a duplicate release changes nothing. */
-export async function releaseAuthority(paymentId: string, chainIds: string[], amountMinor: number, status: Extract<ConcordiumPaymentState, "FAILED" | "EXPIRED">) {
+/**
+ * Reserve the authority budget and insert the payment record in ONE transaction.
+ *
+ * The unique intent hash and the budget update commit together or roll back together: two concurrent arrivals
+ * of one intent cannot leave a reservation behind without a payment, and the loser gets the existing record.
+ */
+export async function reserveAndInsertPayment(input: { reservation: ReservationInput; payment: NewPayment & { intentHash: string } }): Promise<
+  | { ok: false; reason: string; detail: string }
+  | { ok: true; duplicate: true; payment: NonNullable<Awaited<ReturnType<typeof paymentByIntentHash>>> }
+  | { ok: true; duplicate: false; payment: NonNullable<Awaited<ReturnType<typeof paymentByIntentHash>>> }
+> {
+  const db = getDb();
+  try {
+    const out = await db.transaction(async (tx) => {
+      await lockAuthority(tx, input.reservation.rootId);
+      const existing = await tx.query.concordiumPayments.findFirst({ where: eq(concordiumPayments.intentHash, input.payment.intentHash) });
+      if (existing) return { ok: true as const, duplicate: true as const, payment: existing };
+      const reserved = await reserveInTx(tx, input.reservation);
+      if (!reserved.ok) return reserved;
+      const [row] = await tx.insert(concordiumPayments).values({ id: newId("ccp"), ...input.payment, orgId: reserved.orgId }).returning();
+      return { ok: true as const, duplicate: false as const, payment: row! };
+    });
+    return out;
+  } catch (e) {
+    // A concurrent transaction inserted the same intent hash first: return that payment, reserving nothing.
+    if (isUniqueViolation(e)) {
+      const existing = await paymentByIntentHash(input.payment.intentHash);
+      if (existing) return { ok: true, duplicate: true, payment: existing };
+    }
+    throw e;
+  }
+}
+
+function isUniqueViolation(e: unknown): boolean {
+  const code = (e as { code?: string; cause?: { code?: string } } | null)?.code ?? (e as { cause?: { code?: string } } | null)?.cause?.code;
+  return code === "23505";
+}
+
+type PaymentRow = NonNullable<Awaited<ReturnType<typeof paymentById>>>;
+
+async function lockPaymentRoot(tx: Tx, paymentId: string): Promise<PaymentRow | null> {
+  const payment = (await tx.query.concordiumPayments.findFirst({ where: eq(concordiumPayments.id, paymentId) })) ?? null;
+  if (payment?.rootId) await lockAuthority(tx, payment.rootId);
+  return payment;
+}
+
+/**
+ * A verified failure releases the reservation exactly once; a duplicate release changes nothing.
+ * `allowInDoubt` is false by default: an uncertain operation is never silently released. Only an explicit
+ * provider-confirmed failure (or an expiry of a never-submitted reservation) may release one.
+ */
+export async function releaseAuthority(
+  paymentId: string, chainIds: string[], amountMinor: number,
+  status: Extract<ConcordiumPaymentState, "FAILED" | "EXPIRED">,
+  opts: { allowInDoubt?: boolean } = {},
+) {
   const db = getDb();
   return db.transaction(async (tx) => {
+    const payment = await lockPaymentRoot(tx, paymentId);
+    if (!payment) return null;
+    const releasable: ConcordiumPaymentState[] = status === "EXPIRED"
+      ? ["RESERVED", "AWAITING_SIGNATURE"]
+      : ["RESERVED", "AWAITING_SIGNATURE", "VERIFYING", ...(opts.allowInDoubt ? ["SUBMITTED" as const, "IN_DOUBT" as const] : [])];
     const [changed] = await tx.update(concordiumPayments).set({ status }).where(and(
       eq(concordiumPayments.id, paymentId),
-      inArray(concordiumPayments.status, ["RESERVED", "AWAITING_SIGNATURE", "SUBMITTED", "VERIFYING", "IN_DOUBT"]),
+      inArray(concordiumPayments.status, releasable),
     )).returning();
     if (!changed) return null;
-    if (chainIds.length) await tx.update(blocks).set({ reservedMinor: sql`${blocks.reservedMinor} - ${amountMinor}` }).where(inArray(blocks.id, chainIds));
+    if (chainIds.length) {
+      await tx.update(blocks).set({ reservedMinor: sql`${blocks.reservedMinor} - ${amountMinor}` }).where(and(inArray(blocks.id, chainIds), eq(blocks.rootId, changed.rootId!)));
+    }
     return changed;
   });
 }
@@ -192,15 +286,36 @@ export async function releaseAuthority(paymentId: string, chainIds: string[], am
 export async function settleAuthority(paymentId: string, chainIds: string[], amountMinor: number, extra: { transactionHash: string; payer: string | null; finality: string; receipt: Record<string, unknown> }) {
   const db = getDb();
   return db.transaction(async (tx) => {
+    const payment = await lockPaymentRoot(tx, paymentId);
+    if (!payment) return null;
     const [changed] = await tx.update(concordiumPayments).set({
       status: "FINALIZED", transactionHash: extra.transactionHash, payer: extra.payer, finality: extra.finality, receipt: extra.receipt, finalizedAt: new Date(),
     }).where(and(eq(concordiumPayments.id, paymentId), inArray(concordiumPayments.status, ["RESERVED", "AWAITING_SIGNATURE", "SUBMITTED", "VERIFYING", "IN_DOUBT"]))).returning();
     if (!changed) return null;
     if (chainIds.length) {
-      await tx.update(blocks).set({ reservedMinor: sql`${blocks.reservedMinor} - ${amountMinor}`, spentMinor: sql`${blocks.spentMinor} + ${amountMinor}` }).where(inArray(blocks.id, chainIds));
+      await tx.update(blocks).set({ reservedMinor: sql`${blocks.reservedMinor} - ${amountMinor}`, spentMinor: sql`${blocks.spentMinor} + ${amountMinor}` }).where(and(inArray(blocks.id, chainIds), eq(blocks.rootId, changed.rootId!)));
     }
     return changed;
   });
+}
+
+/**
+ * Release reservations that expired before anything was submitted or signed.
+ *
+ * Only RESERVED and AWAITING_SIGNATURE are swept: a SUBMITTED, VERIFYING or IN_DOUBT payment may already be on
+ * the chain, and its reservation is kept until verified evidence says otherwise.
+ */
+export async function releaseExpiredReservations(now = new Date(), limit = 100): Promise<Array<{ id: string; rootId: string | null; chainIds: string[]; amountMinor: number }>> {
+  const rows = await getDb().select().from(concordiumPayments).where(and(
+    inArray(concordiumPayments.status, ["RESERVED", "AWAITING_SIGNATURE"]),
+    sql`${concordiumPayments.expiresAt} is not null and ${concordiumPayments.expiresAt} <= ${now}`,
+  )).limit(limit);
+  const released: Array<{ id: string; rootId: string | null; chainIds: string[]; amountMinor: number }> = [];
+  for (const p of rows) {
+    const done = await releaseAuthority(p.id, p.chainIds ?? [], p.amountMinor, "EXPIRED").catch(() => null);
+    if (done) released.push({ id: done.id, rootId: done.rootId, chainIds: done.chainIds ?? [], amountMinor: done.amountMinor });
+  }
+  return released;
 }
 
 // ---------------------------------------------------------------------------
@@ -249,6 +364,21 @@ export async function paymentByTransaction(hash: string) {
 
 export async function updatePayment(id: string, patch: Partial<typeof concordiumPayments.$inferInsert>) {
   const [row] = await getDb().update(concordiumPayments).set(patch).where(eq(concordiumPayments.id, id)).returning();
+  return row ?? null;
+}
+
+/**
+ * Move a merchant payment to FINALIZED exactly once. A concurrent delivery that lost the race sees null and
+ * must read the record instead of granting the resource a second time.
+ */
+export async function finalizeMerchantPayment(id: string, extra: { transactionHash: string; payer: string | null }) {
+  const [row] = await getDb().update(concordiumPayments).set({
+    status: "FINALIZED", transactionHash: extra.transactionHash, payer: extra.payer, finality: "finalized", finalizedAt: new Date(),
+  }).where(and(
+    eq(concordiumPayments.id, id),
+    eq(concordiumPayments.direction, "merchant"),
+    inArray(concordiumPayments.status, ["VERIFYING", "SUBMITTED", "IN_DOUBT"]),
+  )).returning();
   return row ?? null;
 }
 

@@ -50,6 +50,22 @@ export function getConversionProvider(id = "mock"): ConversionProvider {
   return p;
 }
 
+/** What this deployment can say about each registered provider, without pretending an unconfigured one is ready. */
+export function describeConversionProviders() {
+  return listConversionProviders().map((id) => {
+    try {
+      const p = getConversionProvider(id);
+      return {
+        id, label: p.label, mode: p.mode, live: p.live, configured: true,
+        capabilities: { pairs: [...p.capabilities.pairs], quote: p.capabilities.quote, execute: p.capabilities.execute, readBack: p.capabilities.readBack, reversal: p.capabilities.reversal, note: p.capabilities.note },
+        error: null as string | null,
+      };
+    } catch (e) {
+      return { id, label: id, mode: null, live: false, configured: false, capabilities: null, error: e instanceof Error ? e.message : "Not configured." };
+    }
+  });
+}
+
 /** Tests: remove cached provider instances so a fresh environment/config is read. */
 export function forgetConversionProviders(): void {
   instances.clear();

@@ -178,9 +178,25 @@ export function minorToAtomic(minor: number, decimals: number): string {
  * Capabilities this deployment actually has. A UI or an Agent Card reads this, so it cannot claim x402 support
  * that is not configured.
  */
+/**
+ * Why the Concordium payment path is restricted in production, or null when it may run.
+ *
+ * Settlement currently updates the side reservation counters and `concordium_payments`, but not yet the
+ * multi-asset journal or the proof graph, and CCD amounts are still folded into 2-decimal authority minor
+ * units. Until that integration is complete the payment path is off in production unless an operator explicitly
+ * enables it. Identity, badges and wallet bindings are unaffected.
+ */
+export function concordiumPaymentRestriction(env: Record<string, string | undefined> = process.env): string | null {
+  if (env.NODE_ENV === "production" && env.ENVELOPE_CONCORDIUM_PAYMENTS_ENABLED !== "1") {
+    return "Concordium payments are disabled in production by default: settlement is not yet integrated with the asset journal and proof graph. Set ENVELOPE_CONCORDIUM_PAYMENTS_ENABLED=1 only after that integration is complete.";
+  }
+  return null;
+}
+
 export function capabilities(config: ConcordiumConfig = readConfig()) {
   const problems = parsePltList(config.env[config.network.id === "concordium-mainnet" ? "ENVELOPE_CONCORDIUM_PLT_MAINNET" : "ENVELOPE_CONCORDIUM_PLT_TESTNET"]).problems;
-  const configured = Boolean(config.network.facilitator) && config.signer !== "none";
+  const restricted = concordiumPaymentRestriction(config.env);
+  const configured = Boolean(config.network.facilitator) && config.signer !== "none" && !restricted;
   // A wallet handoff returns a proposal, not a payment. Calling that "x402 support" would tell a merchant or an
   // Agent Card reader that money can move when it cannot, so the two are reported apart.
   const proposalOnly = config.signer === "wallet-handoff";
@@ -200,7 +216,9 @@ export function capabilities(config: ConcordiumConfig = readConfig()) {
     /** True only for a deployment-run signing service behind the policy gate. */
     policyGatedSigner: config.signer === "remote",
     directWalletRoots: config.directWalletRoots,
-    note: !configured
+    note: restricted
+      ? restricted
+      : !configured
       ? "No payment can be signed here: a facilitator and a signer must both be configured."
       : proposalOnly
         ? "A payment can be prepared for a wallet to approve. Nothing is signed or settled by this gateway, so x402 support is not claimed."

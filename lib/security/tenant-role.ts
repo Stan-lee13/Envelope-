@@ -13,7 +13,19 @@ import { sql } from "drizzle-orm";
 import { getDb } from "../db";
 import { assertTenantRoleName, tenantRole } from "../db/tenant-context";
 
-export const REQUIRED_RLS_TABLES = ["accounts", "audit_log", "blocks", "cards", "ledger", "roots", "spends", "transfers"] as const;
+/**
+ * Every organization-scoped table whose row level security is verified in production.
+ *
+ * The first eight are migration 0016; the rest were added with RLS policies by 0018 (Concordium), 0019
+ * (multi-asset journal) and 0021 (conversions). Deployment-level provider tables (`position_entries`,
+ * `rail_accounts`, `position_attributions`, `reconciliation_runs`, `paypal_calls`, `paypal_events`) key on a
+ * principal/owner or the provider account, not an organization, so they are not part of the tenant read model.
+ */
+export const REQUIRED_RLS_TABLES = [
+  "accounts", "audit_log", "blocks", "cards", "ledger", "roots", "spends", "transfers",
+  "asset_balances", "concordium_identities", "concordium_payments", "concordium_wallet_bindings",
+  "conversion_events", "conversion_quotes", "conversion_reviews", "conversions", "journal_entries", "journal_postings", "ledger_accounts",
+] as const;
 
 export type TenantRoleProblem = { code: string; detail: string };
 
@@ -65,7 +77,8 @@ export async function tenantRoleDatabaseProblems(env: NodeJS.ProcessEnv = proces
   const usage = (await db.execute(sql`select has_schema_privilege(${role}, 'public', 'USAGE') as ok`)) as unknown as Array<{ ok: boolean }>;
   if (!usage[0]?.ok) problems.push({ code: "TENANT_ROLE_NO_SCHEMA_USAGE", detail: `${role} has no USAGE on schema public; grant it, or every request-scoped read fails as a missing relation.` });
 
-  const readable = (await db.execute(sql`select count(*)::int as n from unnest(array['accounts','audit_log','blocks','cards','ledger','roots','spends','transfers']) as t(name) where has_table_privilege(${role}, 'public.' || t.name, 'SELECT')`)) as unknown as Array<{ n: number }>;
+  const tableList = REQUIRED_RLS_TABLES.map((t) => `'${t}'`).join(",");
+  const readable = (await db.execute(sql.raw(`select count(*)::int as n from unnest(array[${tableList}]) as t(name) where has_table_privilege('${role.replace(/'/g, "''")}', 'public.' || t.name, 'SELECT')`))) as unknown as Array<{ n: number }>;
   if ((readable[0]?.n ?? 0) !== REQUIRED_RLS_TABLES.length) {
     problems.push({ code: "TENANT_ROLE_CANNOT_READ", detail: `${role} holds SELECT on ${readable[0]?.n ?? 0} of the ${REQUIRED_RLS_TABLES.length} tenant tables.` });
   }

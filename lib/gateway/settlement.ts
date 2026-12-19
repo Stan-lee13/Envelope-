@@ -235,5 +235,8 @@ export async function sweepUnfinished(limit = 40) {
   // Refunds PayPal has not confirmed yet, and whatever payers have disputed.
   for (const r of await settleRefunds().catch(() => [])) if (r.status === "REFUNDED") moved.push({ id: r.spend, from: "PAID", to: "REFUNDED" });
   const disputes = await settleDisputes().catch(() => ({ asked: false, disputes: 0, ours: [] }));
-  return { mode: railMode(), events: { seen: feed.seen, applied: feed.applied.length, outcomes: feed.applied.map((e) => ({ type: e.type, subject: e.subject, outcome: e.outcome })) }, checked: openSpends.length + openTransfers.length, moved, disputes: { asked: disputes.asked, atPayPal: disputes.disputes, aboutPaymentsHere: disputes.ours } };
+  // Concordium reservations that expired before anything was submitted are released; submitted or in-doubt
+  // payments are never swept (they may already be on chain).
+  const concordiumExpired = await (await import("../concordium/store")).releaseExpiredReservations().catch(() => [] as Array<{ id: string }>);
+  return { mode: railMode(), events: { seen: feed.seen, applied: feed.applied.length, outcomes: feed.applied.map((e) => ({ type: e.type, subject: e.subject, outcome: e.outcome })) }, checked: openSpends.length + openTransfers.length, moved, disputes: { asked: disputes.asked, atPayPal: disputes.disputes, aboutPaymentsHere: disputes.ours }, concordiumExpired: concordiumExpired.map((p) => p.id) };
 }

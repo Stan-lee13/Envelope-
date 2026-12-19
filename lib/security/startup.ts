@@ -37,8 +37,28 @@ export function productionSecurityProblems(env: NodeJS.ProcessEnv = process.env)
     problems.push({ code: "DEV_AUTH_BYPASS", detail: "A development authentication bypass is enabled in production." });
   }
 
-  if ((env.ENVELOPE_RAIL_PROVIDER ?? "paypal").trim().toLowerCase() === "mock") {
+  const railId = (env.ENVELOPE_RAIL_PROVIDER ?? "paypal").trim().toLowerCase() || "paypal";
+  if (railId === "mock") {
     problems.push({ code: "MOCK_RAIL_IN_PRODUCTION", detail: "The mock rail is a deterministic test double; it moves no money and must not be selected in production." });
+  }
+
+  // A production deployment must say, out loud, which execution mode it is in. An unset or simulated
+  // PayPal mode silently using the built-in emulator was the default that let a real deployment appear to move money.
+  if (railId === "paypal") {
+    const mode = (env.PAYPAL_MODE ?? "").trim().toLowerCase();
+    if (mode === "simulated") {
+      problems.push({ code: "PAYPAL_SIMULATED_IN_PRODUCTION", detail: "PAYPAL_MODE=simulated uses the built-in emulator; it is not a production rail and must never be selected in production." });
+    } else if (mode !== "sandbox" && mode !== "live") {
+      problems.push({ code: "PAYPAL_MODE_NOT_SET", detail: "Set PAYPAL_MODE explicitly to sandbox or live in production. An unset mode is not allowed to fall back to the simulator." });
+    } else if (!env.PAYPAL_CLIENT_ID || !env.PAYPAL_CLIENT_SECRET) {
+      problems.push({ code: "PAYPAL_CREDENTIALS_MISSING", detail: `PAYPAL_MODE=${mode} needs PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET.` });
+    }
+  }
+
+  // The treasury model decides whose money backs a payout and must be chosen before any money moves.
+  const treasury = (env.ENVELOPE_TREASURY_MODE ?? "").trim().toLowerCase();
+  if (treasury !== "pooled" && treasury !== "allocated") {
+    problems.push({ code: "TREASURY_MODE_NOT_SET", detail: "Set ENVELOPE_TREASURY_MODE to pooled or allocated in production; it is required before money can move." });
   }
 
   return problems;

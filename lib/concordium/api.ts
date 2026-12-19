@@ -14,7 +14,7 @@ import { appBaseUrl } from "../base-url";
 import { buildAgentCard } from "./agent-card";
 import { verifyBadge, httpRegistryReader } from "./badge";
 import { challengeMessage, createBindingChallenge, verifyChallengeSignature, verifyWalletProof, type BindingChallenge, type WalletProof } from "./challenge";
-import { atomicToMinorExact, capabilities, findAsset, readConfig, type ConcordiumConfig } from "./config";
+import { atomicToMinorExact, capabilities, concordiumPaymentRestriction, findAsset, readConfig, type ConcordiumConfig } from "./config";
 import { httpFacilitator, type Facilitator } from "./facilitator";
 import { intentKey, verifyConcordiumIntent, verifyIntentAgainstRequirement, CONCORDIUM_INTENT_VERSION, type SignedConcordiumIntent } from "./intent";
 import * as S from "./store";
@@ -211,6 +211,8 @@ export async function preparePayment(input: In): Promise<Out> {
   const b = z.object({ signed: z.object({ request: z.record(z.string(), z.unknown()), sig: z.string().max(300), chain: z.array(z.unknown()).min(1).max(8) }), requirement: z.record(z.string(), z.unknown()) }).safeParse(input.body);
   if (!b.success) return { status: 400, body: { error: "Give the signed intent and the x402 requirement it answers." } };
   const config = readConfig();
+  const restricted = concordiumPaymentRestriction(config.env);
+  if (restricted) return { status: 503, body: { error: restricted } };
   if (!config.network.facilitator) return { status: 503, body: { error: "This gateway has no Concordium facilitator configured, so a payment cannot be completed." } };
   const signed = b.data.signed as unknown as SignedConcordiumIntent;
   const parsed = parsePaymentRequired({ x402Version: 1, accepts: [b.data.requirement] });
@@ -231,18 +233,22 @@ export async function preparePayment(input: In): Promise<Out> {
   const rootId = signed.chain[0]!.body.id;
   const chainIds = signed.chain.map((b) => b.body.id);
   const amountMinor = verdict.amountMinor!;
-  const reservation = await S.reserveAuthority({ rootId, chainIds, amountMinor, currency: verdict.asset!.symbol });
-  if (!reservation.ok) return { status: 409, body: { error: "The envelope cannot cover this payment.", problems: [{ code: reservation.reason, detail: reservation.detail }] } };
-
-  const payment = await S.insertPayment({
-    orgId: reservation.orgId, direction: "buyer", rootId, leafId: signed.request.leaf, chainIds,
-    agentKey: signed.request.agent, account: signed.request.account, network: config.network.id,
-    assetId: verdict.asset!.id, assetSymbol: verdict.asset!.symbol, decimals: verdict.asset!.decimals,
-    amountAtomic: signed.request.amountAtomic, amountMinor, recipient: signed.request.recipient, resource: signed.request.resource,
-    requirements: requirement as unknown as Record<string, unknown>, requirementsHash: await requirementsHash(requirement),
-    intentHash: key, intent: signed.request as unknown as Record<string, unknown>, status: "RESERVED",
-    expiresAt: new Date(signed.request.expiresAt),
+  // Reservation and payment record commit or roll back together, under the shared root budget lock.
+  const reserved = await S.reserveAndInsertPayment({
+    reservation: { rootId, chainIds, amountMinor, currency: verdict.asset!.symbol },
+    payment: {
+      orgId: null, direction: "buyer", rootId, leafId: signed.request.leaf, chainIds,
+      agentKey: signed.request.agent, account: signed.request.account, network: config.network.id,
+      assetId: verdict.asset!.id, assetSymbol: verdict.asset!.symbol, decimals: verdict.asset!.decimals,
+      amountAtomic: signed.request.amountAtomic, amountMinor, recipient: signed.request.recipient, resource: signed.request.resource,
+      requirements: requirement as unknown as Record<string, unknown>, requirementsHash: await requirementsHash(requirement),
+      intentHash: key, intent: signed.request as unknown as Record<string, unknown>, status: "RESERVED",
+      expiresAt: new Date(signed.request.expiresAt),
+    },
   });
+  if (!reserved.ok) return { status: 409, body: { error: "The envelope cannot cover this payment.", problems: [{ code: reserved.reason, detail: reserved.detail }] } };
+  if (reserved.duplicate) return { body: { paymentId: reserved.payment.id, status: reserved.payment.status, duplicate: true, note: "This signed intent was already received. One intent is one payment." } };
+  const payment = reserved.payment;
 
   // A configured remote signer is reached only through the gate, which claims this payment once before the
   // signing service is called. The default wallet handoff ignores the gate: it signs nothing.
@@ -283,26 +289,83 @@ export async function settlePayment(input: In, facilitator: Facilitator | null =
   if (payload === undefined) return { status: 400, body: { error: "A payment payload is required: the gateway never invents one." } };
 
   const config = readConfig();
+  const restricted = concordiumPaymentRestriction(config.env);
+  if (restricted) return { status: 503, body: { error: restricted } };
   const facilitator_ = facilitator ?? (config.network.facilitator ? httpFacilitator(config.network.facilitator) : null);
   if (!facilitator_) return { status: 503, body: { error: "No facilitator is configured." } };
-  const requirement = payment.requirements as unknown as PaymentRequirements;
+
+  // Re-check external truth before any settlement: the stored requirement must still be the one the payment
+  // committed to, and must match the payment's own terms (network, asset, recipient, amount, resource).
+  const parsedReq = parsePaymentRequired({ x402Version: 1, accepts: [payment.requirements] });
+  const requirement = parsedReq.requirements[0] as PaymentRequirements | undefined;
+  if (!requirement) return { status: 409, body: { error: "The stored payment requirement is not valid x402; refusing to settle.", paymentId: payment.id } };
+  const reqAsset = findAsset(config.network, requirement.asset);
+  const reqHash = await requirementsHash(requirement);
+  if (reqHash !== payment.requirementsHash) return { status: 409, body: { error: "The payment requirement no longer matches the recorded commitment; refusing to settle.", paymentId: payment.id } };
+  if (requirement.network !== config.network.caip2 || !reqAsset || reqAsset.id !== payment.assetId || requirement.payTo !== payment.recipient || requirement.maxAmountRequired !== payment.amountAtomic || requirement.resource !== payment.resource) {
+    return { status: 409, body: { error: "The payment terms do not match the recorded payment; refusing to settle.", paymentId: payment.id } };
+  }
   const chainIds = payment.chainIds ?? [];
   const amountMinor = payment.amountMinor;
 
+  const buildReceipt = (transaction: string, payer: string | null, finalized: boolean) => ({
+    v: "envelope-concordium-receipt/1",
+    payment: payment.id,
+    authority: { root: payment.rootId, leaf: payment.leafId, agent: payment.agentKey, chainIds, intent: payment.intent, note: "The signed intent is the authority, provable offline from the signature and the chain." },
+    payment_: { network: payment.network, asset: payment.assetId, symbol: payment.assetSymbol, decimals: payment.decimals, amountAtomic: payment.amountAtomic, recipient: payment.recipient, resource: payment.resource, requirementsHash: payment.requirementsHash },
+    settlement: { transaction, status: finalized ? "finalized" : "pending", payer: finalized ? payer : null, facilitator: facilitator_.id, asOf: new Date().toISOString() },
+    verification: {
+      offline: ["the intent's signature by the chain's leaf holder", "the chain's links, caps and expiry"],
+      external: ["the transaction's finality on the Concordium network, read from the facilitator"],
+      note: "The signature proves what Envelope allowed. It does not prove the transaction finalized; that is the external line.",
+    },
+    issuedAt: new Date().toISOString(),
+  });
+
+  // Read back a transaction the payment already recorded instead of asking the facilitator to settle again.
+  // An earlier answer of success may have been followed by an unknown status; retrying settle could submit twice.
+  if (payment.transactionHash) {
+    const known = await facilitator_.status(payment.transactionHash);
+    if (known.status === "unavailable" || known.status === "not_found") {
+      await S.updatePayment(payment.id, { status: "IN_DOUBT", problems: [{ code: known.status === "not_found" ? "TRANSACTION_NOT_FOUND" : "FINALITY_UNKNOWN", detail: known.status === "not_found" ? "The facilitator does not report this transaction yet; non-execution is not proven, so the reservation is kept." : known.reason }] });
+      return { status: 202, body: { paymentId: payment.id, status: "IN_DOUBT", transaction: payment.transactionHash, error: "The transaction's outcome is unknown. The reservation is kept; check again later." } };
+    }
+    if (known.status === "failed") {
+      const released = await S.releaseAuthority(payment.id, chainIds, amountMinor, "FAILED", { allowInDoubt: true });
+      return { status: 402, body: { paymentId: payment.id, status: released?.status ?? payment.status, transaction: payment.transactionHash, error: known.reason } };
+    }
+    if (known.status === "pending") {
+      await S.updatePayment(payment.id, { status: "SUBMITTED", finality: "pending" });
+      return { status: 202, body: { paymentId: payment.id, status: "SUBMITTED", transaction: payment.transactionHash, finality: "pending", note: "Submitted and not yet final. Ask again; the reservation stays until it is." } };
+    }
+    if (payment.account && known.payer && known.payer !== payment.account) {
+      await S.updatePayment(payment.id, { status: "IN_DOUBT", problems: [{ code: "PAYER_MISMATCH", detail: `The chain reported payer ${known.payer}, but the intent was signed for ${payment.account}.` }] });
+      return { status: 409, body: { paymentId: payment.id, status: "IN_DOUBT", error: "The payer on the chain does not match the signed intent. Review required." } };
+    }
+    const receipt = buildReceipt(payment.transactionHash, known.payer, true);
+    const done = await S.settleAuthority(payment.id, chainIds, amountMinor, { transactionHash: payment.transactionHash, payer: known.payer, finality: "finalized", receipt });
+    return { body: { paymentId: payment.id, status: done?.status ?? "FINALIZED", transaction: payment.transactionHash, finality: "finalized", receipt } };
+  }
+
   const verify = await facilitator_.verify({ requirements: requirement, payload });
   if (verify.status === "invalid") {
-    const released = await S.releaseAuthority(payment.id, chainIds, amountMinor, "FAILED");
+    const released = await S.releaseAuthority(payment.id, chainIds, amountMinor, "FAILED", { allowInDoubt: true });
     return { status: 402, body: { paymentId: payment.id, status: released?.status ?? payment.status, error: `The facilitator refused the payment: ${verify.reason}` } };
   }
   if (verify.status !== "verified") {
-    await S.updatePayment(payment.id, { status: "IN_DOUBT", problems: [{ code: "VERIFY_NOT_CONFIRMED", detail: verify.status === "pending" ? verify.reason : verify.reason }] });
+    await S.updatePayment(payment.id, { status: "IN_DOUBT", problems: [{ code: "VERIFY_NOT_CONFIRMED", detail: verify.reason }] });
     return { status: 202, body: { paymentId: payment.id, status: "IN_DOUBT", error: "The payment could not be confirmed. The reservation is kept until a positive answer arrives." } };
+  }
+  // When the intent bound a specific source account, the verified payer must be that account.
+  if (payment.account && (!verify.payer || verify.payer !== payment.account)) {
+    const released = await S.releaseAuthority(payment.id, chainIds, amountMinor, "FAILED", { allowInDoubt: true });
+    return { status: 402, body: { paymentId: payment.id, status: released?.status ?? payment.status, error: `The payment does not come from the account the intent bound (${payment.account}).` } };
   }
   await S.updatePayment(payment.id, { status: "VERIFYING" });
 
   const settle = await facilitator_.settle({ requirements: requirement, payload });
   if (settle.status === "failed") {
-    const released = await S.releaseAuthority(payment.id, chainIds, amountMinor, "FAILED");
+    const released = await S.releaseAuthority(payment.id, chainIds, amountMinor, "FAILED", { allowInDoubt: true });
     return { status: 402, body: { paymentId: payment.id, status: released?.status ?? payment.status, error: `Settlement failed: ${settle.reason}` } };
   }
   if (settle.status === "unavailable" || settle.status === "in_doubt" || settle.status === "pending") {
@@ -311,36 +374,32 @@ export async function settlePayment(input: In, facilitator: Facilitator | null =
     return { status: 202, body: { paymentId: payment.id, status: "IN_DOUBT", transaction, error: "Settlement is not confirmed. The reservation is kept; reconcile before trying anything else." } };
   }
 
-  // A transaction hash is recorded once, before finality is claimed.
+  // A transaction hash is recorded once, before finality is claimed. Every later retry reads this status.
+  await S.updatePayment(payment.id, { status: "SUBMITTED", transactionHash: settle.transaction, payer: verify.payer, finality: "pending", facilitator: facilitator_.id, submittedAt: new Date() });
   const chainStatus = await facilitator_.status(settle.transaction);
-  if (chainStatus.status === "failed" || chainStatus.status === "not_found") {
-    const released = await S.releaseAuthority(payment.id, chainIds, amountMinor, "FAILED");
-    return { status: 402, body: { paymentId: payment.id, status: released?.status ?? payment.status, transaction: settle.transaction, error: chainStatus.status === "failed" ? chainStatus.reason : "The facilitator reported a transaction that the chain does not know." } };
+  if (chainStatus.status === "failed") {
+    const released = await S.releaseAuthority(payment.id, chainIds, amountMinor, "FAILED", { allowInDoubt: true });
+    return { status: 402, body: { paymentId: payment.id, status: released?.status ?? payment.status, transaction: settle.transaction, error: chainStatus.reason } };
   }
-  if (chainStatus.status === "unavailable") {
-    await S.updatePayment(payment.id, { status: "IN_DOUBT", transactionHash: settle.transaction, problems: [{ code: "FINALITY_UNKNOWN", detail: chainStatus.reason }] });
+  if (chainStatus.status === "not_found" || chainStatus.status === "unavailable") {
+    // Not-found is NOT proof of non-execution: keep the reservation and park in doubt.
+    await S.updatePayment(payment.id, { status: "IN_DOUBT", transactionHash: settle.transaction, problems: [{ code: chainStatus.status === "not_found" ? "TRANSACTION_NOT_FOUND" : "FINALITY_UNKNOWN", detail: chainStatus.status === "not_found" ? "The facilitator does not report this transaction yet; the reservation is kept." : chainStatus.reason }] });
     return { status: 202, body: { paymentId: payment.id, status: "IN_DOUBT", transaction: settle.transaction, error: "The transaction is submitted but its finality is unknown. The reservation is kept." } };
   }
   const finalized = chainStatus.status === "finalized";
-  const receipt = {
-    v: "envelope-concordium-receipt/1",
-    payment: payment.id,
-    authority: { root: payment.rootId, leaf: payment.leafId, agent: payment.agentKey, chainIds, intent: payment.intent, note: "The signed intent is the authority, provable offline from the signature and the chain." },
-    payment_: { network: payment.network, asset: payment.assetId, symbol: payment.assetSymbol, decimals: payment.decimals, amountAtomic: payment.amountAtomic, recipient: payment.recipient, resource: payment.resource, requirementsHash: payment.requirementsHash },
-    settlement: { transaction: settle.transaction, status: finalized ? "finalized" : "pending", payer: chainStatus.status === "finalized" ? chainStatus.payer : null, facilitator: facilitator_.id, asOf: new Date().toISOString() },
-    verification: {
-      offline: ["the intent's signature by the chain's leaf holder", "the chain's links, caps and expiry"],
-      external: ["the transaction's finality on the Concordium network, read from the facilitator"],
-      note: "The signature proves what Envelope allowed. It does not prove the transaction finalized; that is the external line.",
-    },
-    issuedAt: new Date().toISOString(),
-  };
-  if (finalized) {
-    const done = await S.settleAuthority(payment.id, chainIds, amountMinor, { transactionHash: settle.transaction, payer: chainStatus.status === "finalized" ? chainStatus.payer : null, finality: "finalized", receipt });
-    return { body: { paymentId: payment.id, status: done?.status ?? "FINALIZED", transaction: settle.transaction, finality: "finalized", receipt } };
+  if (!finalized) {
+    const receipt = buildReceipt(settle.transaction, null, false);
+    await S.updatePayment(payment.id, { status: "SUBMITTED", transactionHash: settle.transaction, payer: verify.payer, finality: "pending", receipt });
+    return { status: 202, body: { paymentId: payment.id, status: "SUBMITTED", transaction: settle.transaction, finality: "pending", receipt, note: "Submitted and not yet final. Ask again; the reservation stays until it is." } };
   }
-  await S.updatePayment(payment.id, { status: "SUBMITTED", transactionHash: settle.transaction, payer: null, finality: "pending", receipt });
-  return { status: 202, body: { paymentId: payment.id, status: "SUBMITTED", transaction: settle.transaction, finality: "pending", receipt, note: "Submitted and not yet final. Ask again; the reservation stays until it is." } };
+  const payer = chainStatus.payer ?? verify.payer;
+  if (payment.account && (!payer || payer !== payment.account)) {
+    await S.updatePayment(payment.id, { status: "IN_DOUBT", transactionHash: settle.transaction, problems: [{ code: "PAYER_MISMATCH", detail: `The chain reported payer ${payer ?? "unknown"}, but the intent was signed for ${payment.account}.` }] });
+    return { status: 409, body: { paymentId: payment.id, status: "IN_DOUBT", transaction: settle.transaction, error: "The payer on the chain does not match the signed intent. Review required." } };
+  }
+  const receipt = buildReceipt(settle.transaction, payer, true);
+  const done = await S.settleAuthority(payment.id, chainIds, amountMinor, { transactionHash: settle.transaction, payer, finality: "finalized", receipt });
+  return { body: { paymentId: payment.id, status: done?.status ?? "FINALIZED", transaction: settle.transaction, finality: "finalized", receipt } };
 }
 
 /** GET /api/concordium/payments/:id — what this gateway recorded. No live chain read is implied. */
@@ -366,6 +425,8 @@ type MerchantConfig = { enabled: boolean; reason: string | null; requirement: Pa
 
 export function merchantConfig(env: Record<string, string | undefined> = process.env): MerchantConfig {
   const config = readConfig(env);
+  const restricted = concordiumPaymentRestriction(env);
+  if (restricted) return { enabled: false, reason: restricted, requirement: null, config };
   const need = (name: string) => (env[name] ?? "").trim();
   const path = need("ENVELOPE_X402_RESOURCE");
   const price = need("ENVELOPE_X402_PRICE_ATOMIC");
@@ -424,48 +485,90 @@ export async function x402Settle(input: In, facilitator: Facilitator | null = nu
   // Idempotency on the payload itself: the same bytes are one payment. `intent_hash` is unique, so a second
   // presentation cannot create a second record (or a second delivery).
   const payloadHash = await E.sha256(E.canonical(payload));
-  const duplicate = await S.paymentByIntentHash(payloadHash);
-  if (duplicate) return { status: 409, body: { error: "This payment payload was already presented.", paymentId: duplicate.id, status: duplicate.status } };
-
-  const verify = await f.verify({ requirements: requirement, payload });
-  if (verify.status !== "verified") {
-    return { status: verify.status === "invalid" ? 402 : 503, body: paymentRequiredBody([requirement], verify.status === "invalid" ? verify.reason : "The payment could not be verified. Nothing was released.") };
-  }
-  const settle = await f.settle({ requirements: requirement, payload });
-  if (settle.status !== "settled") {
-    return { status: settle.status === "failed" ? 402 : 503, body: paymentRequiredBody([requirement], settle.status === "failed" ? settle.reason : "Settlement is not confirmed. Nothing was released.") };
-  }
-  const chain = await f.status(settle.transaction);
   const asset = findAsset(m.config.network, requirement.asset)!;
   const minor = atomicToMinorExact(requirement.maxAmountRequired, asset.decimals) ?? 0;
-  // The record is created once per payload. Two requests that both finish settling race on the unique
-  // `intent_hash`; the one that loses creates nothing and is told so instead of receiving the resource twice.
+  const resourceBody = (payer: string | null) => ({ id: requirement.resource, data: { title: "Envelope x402 resource", paid: true, payer }, note: "Paid and final. The receipt is at the payment's status URL." });
+
+  // Claim the intent BEFORE any facilitator call. Two concurrent deliveries of one payload race on the unique
+  // `intent_hash`; only the one that creates the row may call verify/settle. This removes the window where two
+  // arrivals both settle and one later discovers the duplicate.
   const claimed = await S.claimMerchantPayment({
     orgId: input.scope?.orgId ?? null, direction: "merchant", rootId: null, leafId: null, chainIds: [],
     agentKey: null, account: null, network: m.config.network.id, assetId: asset.id, assetSymbol: asset.symbol, decimals: asset.decimals,
     amountAtomic: requirement.maxAmountRequired, amountMinor: minor, recipient: requirement.payTo, resource: requirement.resource,
     requirements: requirement as unknown as Record<string, unknown>, requirementsHash: hash, intentHash: payloadHash, intent: null,
-    status: chain.status === "finalized" ? "FINALIZED" : "SUBMITTED", expiresAt: null,
-    problems: chain.status === "unavailable" ? [{ code: "FINALITY_UNKNOWN", detail: chain.reason }] : [],
+    status: "VERIFYING", expiresAt: null, problems: [],
   });
   if (!claimed.row) return { status: 409, body: { error: "This payment payload was already presented.", status: "duplicate" } };
+
   if (claimed.duplicate) {
+    const row = claimed.row;
+    // A finalized payment is delivered idempotently for the same payload; nothing is settled again.
+    if (row.status === "FINALIZED") {
+      return { body: { paymentId: row.id, status: "FINALIZED", transaction: row.transactionHash, finality: "finalized", duplicate: true, resource: resourceBody(row.payer) } };
+    }
+    // A pending payment has a recovery path: read the recorded transaction's finality and finalize once.
+    if (row.transactionHash && (row.status === "SUBMITTED" || row.status === "IN_DOUBT")) {
+      const chain = await f.status(row.transactionHash);
+      if (chain.status === "finalized") {
+        const done = await S.finalizeMerchantPayment(row.id, { transactionHash: row.transactionHash, payer: chain.payer });
+        const finalRow = done ?? (await S.paymentById(row.id));
+        if (finalRow?.status === "FINALIZED") {
+          return { body: { paymentId: finalRow.id, status: "FINALIZED", transaction: finalRow.transactionHash, finality: "finalized", duplicate: true, resource: resourceBody(finalRow.payer) } };
+        }
+      }
+      if (chain.status === "failed") {
+        await S.updatePayment(row.id, { status: "FAILED", problems: [{ code: "SETTLEMENT_FAILED", detail: chain.reason }] });
+        return { status: 402, body: paymentRequiredBody([requirement], "The submitted transaction failed on the chain. Nothing was released.") };
+      }
+      return { status: 202, body: { paymentId: row.id, status: row.status, transaction: row.transactionHash, finality: chain.status === "pending" ? "pending" : "unknown", duplicate: true, note: "The payment is recorded but not final. The resource is not released yet; retry with the same payload to read it back." } };
+    }
     return { status: 409, body: {
-      paymentId: claimed.row.id, status: claimed.row.status, transaction: claimed.row.transactionHash, duplicate: true,
+      paymentId: row.id, status: row.status, transaction: row.transactionHash, duplicate: true,
       error: "This payment payload was already presented. The resource is released once; read the payment's status instead.",
     } };
   }
+
   const row = claimed.row;
-  await S.updatePayment(row.id, {
-    transactionHash: settle.transaction,
-    payer: verify.payer ?? (chain.status === "finalized" ? chain.payer : null),
-    finality: chain.status === "finalized" ? "finalized" : "pending", facilitator: f.id,
-    ...(chain.status === "finalized" ? { finalizedAt: new Date(), status: "FINALIZED" as const } : {}),
-  });
-  if (chain.status !== "finalized") {
-    return { status: 202, body: { paymentId: row.id, status: "SUBMITTED", transaction: settle.transaction, finality: chain.status, note: "The payment is submitted but not final. The resource is not released yet." } };
+  const verify = await f.verify({ requirements: requirement, payload });
+  if (verify.status !== "verified") {
+    if (verify.status === "invalid") {
+      await S.updatePayment(row.id, { status: "FAILED", problems: [{ code: "VERIFY_INVALID", detail: verify.reason }] });
+      return { status: 402, body: paymentRequiredBody([requirement], verify.reason) };
+    }
+    await S.updatePayment(row.id, { status: "IN_DOUBT", problems: [{ code: "VERIFY_NOT_CONFIRMED", detail: verify.reason }] });
+    return { status: 503, body: paymentRequiredBody([requirement], "The payment could not be verified. Nothing was released.") };
   }
-  return { body: { paymentId: row.id, status: "FINALIZED", transaction: settle.transaction, finality: "finalized", resource: { id: requirement.resource, data: { title: "Envelope x402 resource", paid: true, payer: verify.payer ?? chain.payer }, note: "Paid and final. The receipt is at the payment's status URL." } } };
+  const settle = await f.settle({ requirements: requirement, payload });
+  if (settle.status === "failed") {
+    await S.updatePayment(row.id, { status: "FAILED", problems: [{ code: "SETTLEMENT_FAILED", detail: settle.reason }] });
+    return { status: 402, body: paymentRequiredBody([requirement], settle.reason) };
+  }
+  if (settle.status !== "settled") {
+    await S.updatePayment(row.id, { status: "IN_DOUBT", problems: [{ code: "SETTLEMENT_NOT_CONFIRMED", detail: settle.reason }] });
+    return { status: 503, body: paymentRequiredBody([requirement], "Settlement is not confirmed. Nothing was released.") };
+  }
+  // Record the transaction hash before reading finality, so a retry reads it instead of settling again.
+  await S.updatePayment(row.id, { status: "SUBMITTED", transactionHash: settle.transaction, payer: verify.payer, facilitator: f.id, finality: "pending" });
+  const chain = await f.status(settle.transaction);
+  if (chain.status === "finalized") {
+    const done = await S.finalizeMerchantPayment(row.id, { transactionHash: settle.transaction, payer: chain.payer ?? verify.payer });
+    const finalRow = done ?? (await S.paymentById(row.id));
+    if (finalRow?.status !== "FINALIZED") {
+      return { status: 202, body: { paymentId: row.id, status: finalRow?.status ?? "IN_DOUBT", transaction: settle.transaction, finality: "pending", note: "The payment is not confirmed as finalized yet. The resource is not released." } };
+    }
+    return { body: { paymentId: finalRow.id, status: "FINALIZED", transaction: finalRow.transactionHash, finality: "finalized", resource: resourceBody(finalRow.payer) } };
+  }
+  if (chain.status === "failed") {
+    await S.updatePayment(row.id, { status: "FAILED", transactionHash: settle.transaction, problems: [{ code: "SETTLEMENT_FAILED", detail: chain.reason }] });
+    return { status: 402, body: paymentRequiredBody([requirement], "The submitted transaction failed on the chain. Nothing was released.") };
+  }
+  await S.updatePayment(row.id, {
+    status: chain.status === "unavailable" || chain.status === "not_found" ? "IN_DOUBT" : "SUBMITTED",
+    transactionHash: settle.transaction, payer: verify.payer, finality: "pending",
+    problems: chain.status === "unavailable" || chain.status === "not_found" ? [{ code: chain.status === "not_found" ? "TRANSACTION_NOT_FOUND" : "FINALITY_UNKNOWN", detail: chain.status === "not_found" ? "The facilitator does not report this transaction yet." : chain.reason }] : [],
+  });
+  return { status: 202, body: { paymentId: row.id, status: chain.status === "unavailable" || chain.status === "not_found" ? "IN_DOUBT" : "SUBMITTED", transaction: settle.transaction, finality: chain.status === "pending" ? "pending" : "unknown", note: "The payment is submitted but not final. The resource is not released yet." } };
 }
 
 /** Capabilities, for a UI or a health page. Says what is configured and what is not. */

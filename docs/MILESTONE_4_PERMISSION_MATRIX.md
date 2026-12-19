@@ -27,6 +27,13 @@ separated, every permission is granted to someone).
 | `audit.export` | ✓ | ✓ | | | ✓ | |
 | `api_key.read` | ✓ | ✓ | | | | ✓ |
 | `api_key.manage` | ✓ | ✓ | | | | |
+| `conversion.read` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `conversion.quote` | ✓ | ✓ | ✓ | | | |
+| `conversion.authorize` | ✓ | ✓ | ✓ | | | |
+| `conversion.execute` | ✓ | ✓ | ✓ | | | |
+| `conversion.readback` | ✓ | ✓ | ✓ | | | |
+| `conversion.review.propose` | ✓ | ✓ | ✓ | | | |
+| `conversion.review.approve` | ✓ | | | ✓ | | |
 
 ## Enforced rules
 
@@ -52,3 +59,9 @@ separated, every permission is granted to someone).
   establishes it and enforces it on the context/permission functions, not across every legacy handler.
 * `api_key.*` is a permission with no credential implementation yet. Issuing API keys is a later phase; the
   permission exists so the matrix does not have to change then.
+* The **conversion routes** (Stage 5) are exposed only for a signed-in person acting for their organization.
+  `conversion.readback` is a money permission because a confirmed provider rejection can release reserved funds.
+  `conversion.review.propose` / `conversion.review.approve` are defined and separated, but the manual exception
+  routes are not exposed yet; the service has no manual "set to SETTLED" path.
+* An **autonomous agent conversion** is not exposed. It needs explicit asset-aware delegated authority, which
+  the signed Envelope does not yet express.

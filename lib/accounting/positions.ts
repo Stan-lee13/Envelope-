@@ -181,10 +181,18 @@ type Post = Omit<Movement, "bucket" | "kind" | "deltaMinor">;
 export const postCapture = (a: Post & { amountMinor: number; pending?: boolean }, q?: Query) =>
   recordExternalMovement({ ...a, deltaMinor: a.amountMinor, bucket: a.pending ? "pending" : "available", kind: a.pending ? "capture_pending" : "capture" }, q);
 
-/** A capture the provider was still reviewing has completed: the pending amount becomes settled. */
+/**
+ * A capture the provider was still reviewing has completed: the pending amount becomes settled.
+ *
+ * Each movement needs its own unique key: the schema is unique on (rail, currency, bucket, kind, ref).
+ * The pending reversal therefore uses the `:settled` reference too (a negative `capture_pending`), not the
+ * original pending reference — reusing the original would collide with the pending arrival and be dropped
+ * by ON CONFLICT DO NOTHING, leaving the pending bucket positive for ever.
+ */
 export async function postCaptureSettled(a: Post & { amountMinor: number }, q?: Query): Promise<void> {
-  await recordExternalMovement({ ...a, ref: `${a.ref}:settled`, deltaMinor: a.amountMinor, bucket: "available", kind: "adjustment", memo: "capture completed" }, q);
-  await recordExternalMovement({ ...a, deltaMinor: -a.amountMinor, bucket: "pending", kind: "capture_pending", memo: "capture completed" }, q);
+  const ref = `${a.ref}:settled`;
+  await recordExternalMovement({ ...a, ref, deltaMinor: a.amountMinor, bucket: "available", kind: "adjustment", memo: "capture completed" }, q);
+  await recordExternalMovement({ ...a, ref, deltaMinor: -a.amountMinor, bucket: "pending", kind: "capture_pending", memo: "capture completed" }, q);
 }
 
 /** A payout left the provider's account. */

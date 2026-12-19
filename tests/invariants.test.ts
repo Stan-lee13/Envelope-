@@ -128,12 +128,23 @@ d("randomized runs against the money rules (simulated PayPal)", async () => {
 
     // ---- what the model expects ------------------------------------------------------------------
     /** The reasons the gateway must give for a payment or a promise from this node. Empty: it must go through. */
+    /** Amounts committed in the approval window under one block of the delegation tree. */
+    function approvalCommitted(blockId: string): number {
+      return pays
+        .filter((p) => !["FAILED/refunded", "LAPSED"].includes(p.state) && line(p.node).some((b) => b.id === blockId))
+        .reduce((sum, p) => sum + p.amount, 0);
+    }
     function verdict(n: MNode, amount: number, payeeIx: number, purposeIx: number, promise: { releaseBy: string | null } | null): E.Reason[] {
       const c = n.caps, why = new Set<E.Reason>();
       if (amount > c.perPayment) why.add("OVER_PER_PAYMENT");
       if (n.payeeIx !== null && !n.payeeIx.includes(payeeIx)) why.add("PAYEE_NOT_ALLOWED");
       if (n.purposeIx !== null && !n.purposeIx.includes(purposeIx)) why.add("PURPOSE_NOT_ALLOWED");
-      if (c.approveOver !== undefined && amount > c.approveOver && !(promise && promise.releaseBy === n.root.owner.publicKey)) why.add("NEEDS_OWNER_APPROVAL");
+      // Aggregate across the authority tree: split requests cannot avoid the owner's threshold.
+      for (const b of line(n)) {
+        if (b.caps.approveOver !== undefined && !(promise && promise.releaseBy === n.root.owner.publicKey) && approvalCommitted(b.id) + amount > b.caps.approveOver) {
+          why.add("NEEDS_OWNER_APPROVAL");
+        }
+      }
       const withinTerms = why.size === 0;
       if (POOL[payeeIx]!.kind === "ghost") why.add("PAYEE_ACCOUNT_UNKNOWN");
       if (n.root.closed) why.add("REVOKED");

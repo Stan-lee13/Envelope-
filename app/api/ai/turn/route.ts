@@ -1,4 +1,5 @@
 import { allow, chat, modelConfig } from "@/lib/ai/model";
+import { demoEnabled } from "@/lib/api/route-policy";
 import { sanitizeContext, sanitizeTurns, stageOpening, STAGES, STAGE_TOOLS, type Stage } from "@/lib/ai/mission";
 import { clientIp, json, sameOrigin } from "@/lib/http";
 
@@ -11,6 +12,7 @@ export const maxDuration = 60;
  * a proposal: the browser turns each tool call into a signed request and the gateway decides.
  */
 export async function POST(req: Request) {
+  if (!demoEnabled()) return json({ error: "This demo endpoint is not available in production." }, 404);
   if (!sameOrigin(req)) return json({ error: "Cross-origin request refused." }, 403);
   const cfg = modelConfig(req);
   if (!cfg) return json({ error: "No model is connected to this copy. Use the scripted agents, or bring your own agent with the CLI or MCP server." }, 503);

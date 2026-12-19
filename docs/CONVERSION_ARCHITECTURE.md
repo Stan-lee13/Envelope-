@@ -78,6 +78,56 @@ provider reference, quote fingerprint, exact rate, received amount, actual fee, 
 slippage. A rejected/failed conversion posts a `release` entry returning reserved funds to available; a
 settled reversal posts a `reversal` entry and a `release` entry.
 
+## 3a. HTTP API and UI (Stage 5)
+
+All routes are session routes: the organization comes from the server-validated session, never the body. The
+route policy in `lib/api/route-policy.ts` names each permission and `lib/api/next.ts` enforces it.
+
+| Route | Permission | What it does |
+| --- | --- | --- |
+| `GET /api/conversions` | `conversion.read` | The caller organization's conversions. |
+| `GET /api/conversions/:id` | `conversion.read` | One conversion, its event trail, provider facts and receipt-signature check. |
+| `GET /api/conversions/assets` | `conversion.read` | Canonical asset registry (exact decimals, status, provider support). |
+| `GET /api/conversions/providers` | `conversion.read` | Each registered provider: configured or not, mode (mock/sandbox/live), declared capabilities. |
+| `POST /api/conversions/quotes` | `conversion.quote` | Calls the provider for a quote and stores a `QUOTED` conversion. Moves no money. |
+| `GET /api/conversions/quotes/:id` | `conversion.read` | One immutable quote, org-scoped; another org's quote is 404. |
+| `POST /api/conversions/:id/authorize` | `conversion.authorize` | Human authorization. Owner is forced to the session organization, `authorizedBy` to the user, and the exact quote fingerprint must match. |
+| `POST /api/conversions/:id/reserve` | `conversion.execute` | Posts the asset-journal reserve entry. Idempotent. |
+| `POST /api/conversions/:id/execute` | `conversion.execute` | Calls the provider outside the transaction. Uncertain outcomes park `IN_DOUBT` and keep the reserve. |
+| `POST /api/conversions/:id/readback` | `conversion.readback` | Explicit, rate-limited provider read-back. A thrown/unavailable read keeps the reserve. |
+| `GET /api/conversions/reviews` | `conversion.read` | Exception reviews of the caller's organization (proposal, evidence, decision). |
+| `POST /api/conversions/:id/reviews` | `conversion.review.propose` | Proposes returning reserved source funds of an `IN_DOUBT` or `REVIEW_REQUIRED` conversion, with a reason and recorded evidence. Moves no money. |
+| `POST /api/conversions/reviews/:id/decide` | `conversion.review.approve` | Approves or rejects an open proposal. The proposer can never decide it. Approval releases only the reserve and sets the conversion to `FAILED` (`RELEASED_BY_REVIEW`). |
+
+**Production guard:** `requestQuote`, `authorizeConversion`, `reserveConversion` and `executeConversion` refuse
+a non-live provider when `NODE_ENV=production` (`LIVE_PROVIDER_REQUIRED`, 503). The guard runs before any state
+or funds change. The mock provider stays available for local development and tests only.
+
+**Two-person exception review:** migration `0022_conversion_reviews.sql` adds `conversion_reviews` (RLS
+enabled, in `REQUIRED_RLS_TABLES`). A proposal needs a reason and recorded evidence (10–500 characters each).
+At most one proposal can be open per conversion. The approver must be a different user from the proposer,
+whatever their role. Approval posts a release journal entry for the reserve, marks the conversion `FAILED` with
+both identities and the evidence in the event log, and never marks it `SETTLED`. A conversion that is settled,
+or was settled before, is refused (`NOT_RELEASABLE`). A proposal becomes stale if the conversion changed before
+decision (`REVIEW_STALE`).
+
+**No agent route:** an autonomous agent conversion needs explicit, asset-aware delegated authority. The signed
+Envelope currently carries fiat-style caps only, so an agent cannot convert through this API. Human session
+authorization is required until that authority extension exists.
+
+**Review roles:** `conversion.review.propose` is held by owner, admin and finance; `conversion.review.approve`
+is held by owner and approver only, and counts as a money permission (a suspended organization is refused).
+The server enforces the two-person rule per user. No route accepts "SETTLED".
+
+**Transaction identity:** `GET /api/conversions/:id` includes `transaction` (`envelope-transaction/1`, id
+`conversion:<id>`) linking the organization, authorizer, provider references, journal entry ids and receipt
+metadata. See `lib/accounting/transaction.ts` and `docs/TRANSACTION_IDENTITY.md`.
+
+**UI:** `app/conversions/view.tsx` shows the asset and provider mode clearly, requests a quote, requires the
+person to enter a reference, shows the full quote (pay, fee, receive, protected minimum, atomic rate, slippage,
+expiry, fingerprint), then walks `authorize → reserve → execute → read-back`, with the event trail and receipt
+signature check. Mock, sandbox and live modes are labelled separately.
+
 ## 4. Service API (`lib/conversion`, re-exported from `lib/conversion/index.ts`)
 
 | Function | Purpose |

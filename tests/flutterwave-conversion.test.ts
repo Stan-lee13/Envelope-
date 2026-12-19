@@ -24,10 +24,10 @@ d("Flutterwave adapter end-to-end with a fake transport (offline contract)", asy
     return id;
   };
   beforeEach(async () => {
-    await getDb().execute(sql`truncate table conversion_events, conversions, conversion_quotes, journal_postings, journal_entries, asset_balances, ledger_accounts restart identity cascade`);
+    await getDb().execute(sql`truncate table conversion_reviews, conversion_events, conversions, conversion_quotes, journal_postings, journal_entries, asset_balances, ledger_accounts restart identity cascade`);
   });
   afterAll(async () => {
-    await getDb().execute(sql`truncate table conversion_events, conversions, conversion_quotes, journal_postings, journal_entries, asset_balances, ledger_accounts restart identity cascade`);
+    await getDb().execute(sql`truncate table conversion_reviews, conversion_events, conversions, conversion_quotes, journal_postings, journal_entries, asset_balances, ledger_accounts restart identity cascade`);
     for (const id of orgs) await getDb().delete(schema.organizations).where(eq(schema.organizations.id, id)).catch(() => undefined);
   });
 

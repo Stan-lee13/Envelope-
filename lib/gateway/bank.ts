@@ -17,7 +17,7 @@
  */
 import { and, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { getDb } from "../db";
-import { accounts, cards, ledger, spends, transfers, type Account, type Card, type Spend, type Transfer, type TransferReceipt } from "../db/schema";
+import { accounts, cards, ledger, roots, spends, transfers, type Account, type Card, type Spend, type Transfer, type TransferReceipt } from "../db/schema";
 import { readInTenant, visibleTo, type TenantDb, type TenantScope } from "../db/tenant-context";
 import { UserFacingError } from "../errors";
 import * as E from "../envelope/core";
@@ -535,8 +535,12 @@ async function finishRefund(s: Spend, acct: Account, memo: string): Promise<Refu
       return { status: "PENDING", spendId: s.id, refundId: null, reasons: [], balanceMinor: (await db.query.accounts.findFirst({ where: eq(accounts.agent, acct.agent) }))?.balanceMinor ?? null };
     }
   }
-  // The provider sent the money back to the payer. Recorded once: the refund's own reference is the spend.
-  await postRefund({ owner: acct.owner, rail: rail().id, currency: s.currency, externalAccountId: await railAccountIdentity({ rail: rail().id, currency: s.currency }), amountMinor: s.amountMinor, ref: s.id, memo: `refund ${refundId}` });
+  // The provider sent the money back to the payer's funding source. The provider position belongs to the
+  // owner whose capture was credited there (the root principal), not to the payee's account owner: the payee
+  // only loses its internal balance claim, which its own ledger entry above already records.
+  const spendRoot = await db.query.roots.findFirst({ where: eq(roots.id, s.rootId), columns: { principal: true } });
+  const capturedOwner = spendRoot?.principal ?? acct.owner;
+  await postRefund({ owner: capturedOwner, rail: rail().id, currency: s.currency, externalAccountId: await railAccountIdentity({ rail: rail().id, currency: s.currency }), amountMinor: s.amountMinor, ref: s.id, memo: `refund ${refundId}` });
   const u = await markRefundedByPayee(s.id, refundId, acct.label, memo);
   await note(acct, "balance.refunded", "OK", s.id, { amount: s.amountMinor, refund: refundId, capture: s.captureId });
   return { status: "REFUNDED", spendId: s.id, refundId: u.refundId, reasons: u.reasons, balanceMinor: (await db.query.accounts.findFirst({ where: eq(accounts.agent, acct.agent) }))?.balanceMinor ?? null };

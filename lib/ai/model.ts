@@ -15,7 +15,8 @@ export type ModelConfig = { url: string; key: string; model: string; via: "custo
 export function modelConfig(req: Request): ModelConfig | null {
   const base = process.env.AI_BASE_URL?.replace(/\/$/, "");
   if (base && process.env.AI_API_KEY) return { url: `${base}/chat/completions`, key: process.env.AI_API_KEY, model: process.env.AI_MODEL || "gpt-4o-mini", via: "custom" };
-  const key = process.env.AI_GATEWAY_API_KEY || req.headers.get("x-vercel-oidc-token") || process.env.VERCEL_OIDC_TOKEN;
+  // Never accept a caller-supplied credential header: that would let a stranger use the deployment as a model proxy.
+  const key = process.env.AI_GATEWAY_API_KEY || process.env.VERCEL_OIDC_TOKEN;
   if (key) return { url: "https://ai-gateway.vercel.sh/v1/chat/completions", key, model: process.env.AI_MODEL || "anthropic/claude-haiku-5.5", via: "vercel-ai-gateway" };
   return null;
 }

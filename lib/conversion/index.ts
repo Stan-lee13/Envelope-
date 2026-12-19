@@ -8,7 +8,7 @@ export {
 } from "./types";
 export { expectedToAtomic, quoteFingerprint, validateProviderQuote, type ValidatedQuote } from "./validation";
 export { MOCK_PROVIDER_ID, MockConversionProvider, type MockConversionProviderOptions, type MockConversionScenario } from "./mock-provider";
-export { forgetConversionProviders, getConversionProvider, listConversionProviders, registerConversionProvider } from "./registry";
+export { describeConversionProviders, forgetConversionProviders, getConversionProvider, listConversionProviders, registerConversionProvider } from "./registry";
 export {
   FLUTTERWAVE_CANDIDATE_PAIRS, FlutterwaveConversionProvider, FlutterwaveTransportError, flutterwaveConfigFromEnv,
   flutterwaveConfigured, flutterwavePairAmountOk,
@@ -16,7 +16,7 @@ export {
   type FlutterwaveRawQuote, type FlutterwaveRawRead, type FlutterwaveTransport, type FlutterwaveTransportErrorCode,
 } from "./flutterwave-provider";
 export {
-  authorizeConversion, conversionById, conversionByRef, conversionEventsFor, conversionsFor, executeConversion, readConversion,
-  requestQuote, reserveConversion, verifyConversionReceipt,
-  type AuthorizeConversionInput, type ConversionQuoteResult, type RequestQuoteInput, type ReserveConversionResult,
+  authorizeConversion, conversionById, conversionByRef, conversionEventsFor, conversionReviewById, conversionReviewsFor, conversionsFor,
+  decideConversionReview, executeConversion, proposeConversionReview, quoteById, readConversion, requestQuote, reserveConversion, verifyConversionReceipt,
+  type AuthorizeConversionInput, type ConversionQuoteResult, type DecideReviewInput, type ProposeReviewInput, type RequestQuoteInput, type ReserveConversionResult, type ReviewDecision,
 } from "./service";

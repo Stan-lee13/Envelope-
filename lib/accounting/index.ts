@@ -18,3 +18,5 @@ export {
   postJournalEntry, provisionAssetAccount, reconcileAssetJournal, releaseAssetReserve, reserveAsset, reverseJournalEntry, transferAsset, unbalancedAssets,
 } from "./journal";
 export type { AssetBalanceView, JournalFinding, JournalInput, JournalReconciliation, LedgerAccountSpec, PostedEntry, PostingRequest, ProvisionedAccount } from "./journal";
+export { conversionTransactionIdentity, paymentTransactionIdentity, publicTransactionIdentity, TRANSACTION_ID_VERSION } from "./transaction";
+export type { TransactionIdentity, TransactionProviderRef } from "./transaction";

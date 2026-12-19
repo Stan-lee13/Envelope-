@@ -12,9 +12,11 @@
  */
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import { getDb } from "../db";
+import { visibleTo, type TenantScope } from "../db/tenant-context";
 import { accounts, blocks, cards, ledger, roots, spends, transfers, type Spend } from "../db/schema";
 import * as E from "../envelope/core";
 import { rail, railMode, railRef } from "../rails";
+import { paymentTransactionIdentity, publicTransactionIdentity } from "../accounting/transaction";
 import { PROMISE_NOTE_VERSION, gatewayKey, maskEmail } from "./service";
 
 export type Check =
@@ -52,7 +54,19 @@ type Fact = [string, string];
 const when = (d: Date | string | null | undefined) => (d ? new Date(d).toISOString() : null);
 const list = (x: string[] | null | undefined, none: string) => (x && x.length ? x.join(", ") : none);
 
-export async function proof(rootId: string, onlySpend?: string) {
+const maskText = (s: string) => s.replace(/([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*(@[A-Za-z0-9.-]+)/g, "$1•••$2");
+const PRIVATE_FACT_LABELS = new Set(["The agent's stated reason", "Note", "For"]);
+const PRIVATE_NODE_KINDS = new Set<ProofNode["kind"]>(["refused", "card", "charge", "account", "transfer"]);
+
+/**
+ * Build the proof graph for an envelope or one payment.
+ *
+ * `scope` decides the projection. A caller whose organization owns the envelope gets the full operational graph.
+ * Everyone else — unauthenticated callers and other organizations — gets the public view: the signed chain,
+ * request, acceptance, capture, payout/credit and receipt checks stay, while refusals, payee-owner balances,
+ * cards, later transfers, free-text memos/notes and live provider authorization ids are removed.
+ */
+export async function proof(rootId: string, onlySpend?: string, opts: { scope?: TenantScope | null } = {}) {
   const db = getDb();
   const root = await db.query.roots.findFirst({ where: eq(roots.id, rootId) });
   if (!root) return null;
@@ -339,10 +353,38 @@ export async function proof(rootId: string, onlySpend?: string) {
     { row: base + 7, label: "What it paid next", hint: "out of its balance, on its own signature or a merchant's" },
   ].filter((r) => nodes.some((n) => n.row === r.row));
 
+  const publicView = !opts.scope || !visibleTo(opts.scope, root.orgId);
+  let outNodes = nodes;
+  let outEdges = edges;
+  if (publicView) {
+    outNodes = nodes
+      .filter((n) => !PRIVATE_NODE_KINDS.has(n.kind))
+      .map((n) => ({
+        ...n,
+        title: maskText(n.title),
+        subtitle: maskText(n.subtitle),
+        facts: n.facts
+          .filter(([k]) => !PRIVATE_FACT_LABELS.has(k))
+          .map(([k, v]) => [k, maskText(v)] as [string, string]),
+        // A refusal reason or an internal record label can name private counterparties; keep only accepted signed evidence.
+        ...(n.kind === "refused" ? { checks: [] } : {}),
+      }));
+    const kept = new Set(outNodes.map((n) => n.id));
+    outEdges = edges.filter((e) => kept.has(e.from) && kept.has(e.to));
+  }
+
+  const tx = focus ? paymentTransactionIdentity({ root, spend: focus }) : null;
+
   return {
-    root: { id: root.id, title: root.title, owner: root.principalName, ownerKey: root.principal, status: root.status, limitMinor: root.limitMinor, capturedMinor: root.capturedMinor, releasedMinor: root.releasedMinor, authorizationId: root.authorizationId },
+    root: {
+      id: root.id, title: publicView ? maskText(root.title) : root.title, owner: root.principalName, ownerKey: root.principal,
+      status: root.status, limitMinor: root.limitMinor, capturedMinor: root.capturedMinor, releasedMinor: root.releasedMinor,
+      // A live provider authorization id is operational data and stays out of the public projection.
+      authorizationId: publicView ? null : root.authorizationId,
+    },
     focus: focus ? { spend: focus.id, amountMinor: focus.amountMinor, payee: focus.payeeAgent ? focus.payee : maskEmail(focus.payee) } : null,
-    mode: railMode(), gateway: gw.publicKey, at: new Date().toISOString(),
-    rows: rowLabels, nodes, edges,
+    transaction: tx ? (publicView ? publicTransactionIdentity(tx) : tx) : null,
+    mode: railMode(), publicView, gateway: gw.publicKey, at: new Date().toISOString(),
+    rows: rowLabels, nodes: outNodes, edges: outEdges,
   };
 }

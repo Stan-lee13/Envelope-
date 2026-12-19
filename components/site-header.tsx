@@ -11,6 +11,7 @@ export function SiteHeader() {
       <nav className="flex items-center gap-1 sm:gap-2" aria-label="Main">
         <Link className="btn btn-quiet btn-sm hidden !text-[.84rem] lg:inline-flex" href="/treasury">Treasury</Link>
         <Link className="btn btn-quiet btn-sm hidden !text-[.84rem] md:inline-flex" href="/bank">Accounts</Link>
+        <Link className="btn btn-quiet btn-sm hidden !text-[.84rem] lg:inline-flex" href="/conversions">Conversions</Link>
         <Link className="btn btn-quiet btn-sm hidden !text-[.84rem] md:inline-flex" href="/cards">Cards</Link>
         <Link className="btn btn-quiet btn-sm hidden !text-[.84rem] md:inline-flex" href="/auditor">Auditor</Link>
         <Link className="btn btn-quiet btn-sm hidden !text-[.84rem] lg:inline-flex" href="/developers">Developers</Link>

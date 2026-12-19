@@ -4,6 +4,7 @@ import { gatewayRunsInBrowser } from "@/lib/deployment";
 import { json } from "@/lib/http";
 import { keysSealed } from "@/lib/keystore";
 import { rail, railMode } from "@/lib/rails";
+import { treasuryConfigured, treasuryMode } from "@/lib/accounting/policy";
 import { tenantRole } from "@/lib/db/tenant-context";
 
 export const dynamic = "force-dynamic";
@@ -36,6 +37,7 @@ export async function GET() {
   }
   return json({
     ok: db === "ok", gateway: "server", db, paypalMode: railMode(), rail: railInfo,
+    treasury: { mode: treasuryMode(), explicitlyConfigured: treasuryConfigured() },
     keysAtRest: keysSealed() ? "sealed" : "plain",
     tenant: { requestRole: tenantRole() ?? null, rlsTables },
     signatures: { algorithm: "Ed25519", postQuantum: false },

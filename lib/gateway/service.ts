@@ -31,12 +31,26 @@ import { classifyPayoutItem, mayRetryAutomatically, payoutCameBack } from "../ra
 import { attributePayoutItem } from "./payout-item";
 // Where money actually arrived, per provider and currency (docs/MULTI_RAIL_ACCOUNTING.md).
 import { ensureRailAccount, postCapture, postCaptureSettled, postPayout, postPayoutReturn, postRefund, railAccountIdentity, requireProviderLiquidity } from "../accounting";
+import { assertTreasuryPolicy } from "../accounting/policy";
 // Receipts are provider-neutral from v2 on; v1 verification is kept for ever (lib/gateway/receipts.ts).
 import { RECEIPT_V1, RECEIPT_VERSIONS, RECEIPT_V2, paymentReceiptV2, settlementStateOf, verifyReceiptSignature } from "./receipts";
 import { openJwk, sealJwk } from "../keystore";
 import { audit } from "../services/audit";
 
 export const MAX_ROOT_MINOR = 1_000_00; // demo ceiling: $1,000 per envelope
+
+/**
+ * Whether the deployment's own test instrument may fund a hold with no payer present.
+ *
+ * Never in production. Never in live mode. A local simulator or mock rail is allowed (and labelled as such);
+ * a real sandbox hold needs an explicit opt-in so a public deployment cannot spend its sandbox card by accident.
+ */
+export function sandboxInstrumentAllowed(mode: string = railMode(), env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.NODE_ENV === "production") return false;
+  if (mode === "simulated" || mode === "mock") return true;
+  if (mode === "sandbox") return env.ENVELOPE_ALLOW_SANDBOX_INSTRUMENT === "1";
+  return false;
+}
 /** The version new receipts are issued in, and every version that must keep verifying. */
 export const RECEIPT_VERSION = RECEIPT_V2;
 export { RECEIPT_V1, RECEIPT_VERSIONS, RECEIPT_V2 };
@@ -150,7 +164,17 @@ export async function registerRoot(a: { chain: E.Envelope; principalName: string
       if (o.status !== "APPROVED") throw new UserFacingError(`That ${r.label} order can no longer back an envelope (${r.label} says ${o.status}).`, 409);
       payer = { id: o.payerId, email: o.payerEmail };
       auth = await r.holds.authorizeApproved({ order: o.ref, reference: b.body.id });
-    } else auth = await r.holds.authorize({ reference: b.body.id, title: a.title, amount: amount(caps.limit, caps.currency) });
+    } else {
+      // A deployment-owned test instrument is never a public funding source. Without a payer-approved order
+      // only an explicitly allowed local/sandbox demo may place a hold; production and live funding must fail closed.
+      if (!sandboxInstrumentAllowed(railMode())) {
+        throw new UserFacingError(
+          `A ${r.label} hold needs a payer-approved order. Open the checkout with /api/envelopes/approval and seal with its paypalOrderId. ` +
+          `Nothing was held.`, 422,
+        );
+      }
+      auth = await r.holds.authorize({ reference: b.body.id, title: a.title, amount: amount(caps.limit, caps.currency) });
+    }
   } catch (e) {
     // A rail that cannot hold funds must not appear to have sealed anything. Say what is missing.
     if (isRailError(e) && e.code === "unsupported_capability") {
@@ -327,6 +351,24 @@ async function admit(kind: "spend" | "promise", signed: E.SignedSpend | E.Signed
             reasons.push(i === chain.length - 1
               ? { code: "OVER_ENVELOPE_LIMIT", at: row.id, detail: `${row.holderLabel} has ${E.money(left, row.caps.currency)} left of ${E.money(row.caps.limit, row.caps.currency)}` }
               : { code: "OVER_ANCESTOR_LIMIT", at: row.id, detail: `${row.holderLabel}'s envelope, above this one, has ${E.money(left, row.caps.currency)} left of ${E.money(row.caps.limit, row.caps.currency)}` });
+          }
+          // An approval threshold is meaningful across the whole delegated tree, not per request: several
+          // smaller payments or promises under the same authority must not add up past the owner's threshold.
+          // The window is trailing 24 hours; a promise naming the owner as its releaser is the approval path itself.
+          if (row.caps.approveOver !== undefined) {
+            const ownerRelease = kind === "promise" && (r as E.PromiseRequest).releaseBy === root.principal;
+            if (!ownerRelease) {
+              const agg = await tx.select({ total: sql<number>`coalesce(sum(${spends.amountMinor}), 0)::int` }).from(spends).where(and(
+                eq(spends.rootId, root.id),
+                inArray(spends.status, ["RESERVED", "PROMISED", "CAPTURED", "PAID", "PAYOUT_PENDING", "UNCLAIMED", "REFUND_DUE"]),
+                sql`${spends.createdAt} > ${new Date(Date.now() - 86_400_000)}`,
+                sql`${spends.chainIds} @> ${JSON.stringify([row.id])}::jsonb`,
+              ));
+              const committed = agg[0]?.total ?? 0;
+              if (committed + r.amount > row.caps.approveOver && !reasons.some((v) => v.code === "NEEDS_OWNER_APPROVAL")) {
+                reasons.push({ code: "NEEDS_OWNER_APPROVAL", at: row.id, detail: `${E.money(committed, row.caps.currency)} is already committed under ${row.holderLabel}'s authority in the last 24 hours; this ${E.money(r.amount, row.caps.currency)} payment would exceed the owner's ${E.money(row.caps.approveOver, row.caps.currency)} approval threshold. Only the owner's approval can release it: set the money aside as a promise naming the owner as releaseBy.` });
+              }
+            }
           }
         }
       }
@@ -606,6 +648,9 @@ async function settleOnce(spendId: string, lease: SettlementLease): Promise<Spen
   if (s.status !== "RESERVED" && s.status !== "CAPTURED") return s;
   const root = (await db.query.roots.findFirst({ where: eq(roots.id, s.rootId) }))!;
   const r = rail();
+  // A production deployment must have chosen its treasury model before an irreversible capture, not only
+  // before a later payout. This throws (503) without touching the reservation when the mode is unset/invalid.
+  assertTreasuryPolicy();
 
   if (!s.captureId) {
     const line = await db.select({ id: blocks.id, label: blocks.holderLabel, revokedAt: blocks.revokedAt }).from(blocks).where(inArray(blocks.id, s.chainIds));
@@ -664,8 +709,9 @@ async function settleOnce(spendId: string, lease: SettlementLease): Promise<Spen
         if (u) {
           await tx.update(blocks).set({ reservedMinor: sql`${blocks.reservedMinor} - ${s.amountMinor}` }).where(inArray(blocks.id, s.chainIds));
           await tx.update(roots).set({ capturedMinor: sql`${roots.capturedMinor} - ${s.amountMinor}` }).where(eq(roots.id, root.id));
-          // The money never arrived at the provider: the pending arrival is taken back off the books.
-          await postCapture({ owner: root.principal, rail: r.id, currency: s.currency, externalAccountId, amountMinor: s.amountMinor, ref: s.id, memo: "capture not completed", pending: true }, tx);
+          // The money never arrived at the provider: the pending arrival is taken back off the books with its
+          // own unique key (reusing the arrival's key would be dropped by ON CONFLICT DO NOTHING).
+          await postCapture({ owner: root.principal, rail: r.id, currency: s.currency, externalAccountId, amountMinor: -s.amountMinor, ref: `${s.id}:not-completed`, memo: "capture not completed", pending: true }, tx);
         }
         return u ?? (await tx.query.spends.findFirst({ where: eq(spends.id, s.id) }))!;
       });
@@ -1587,6 +1633,35 @@ export async function reconcileTreasury(principal: string) {
 }
 
 /** Agents the gateway has seen most recently. */
+/**
+ * A sanitized public view of one agent: identity and public receiving details only.
+ *
+ * Balances, ledger rows, spending history, refused requests, limits, memos and card terms are organizational
+ * data and never leave `agentProfile` for an unauthenticated caller.
+ */
+export async function publicAgentProfile(key: string) {
+  const p = await agentProfile(key);
+  if (!p) return null;
+  const live = p.accounts.filter((a) => a.state === "LIVE").length;
+  return {
+    key: p.key,
+    account: p.account,
+    label: p.label,
+    firstSeenAt: p.firstSeenAt,
+    active: live > 0,
+    envelopes: p.accounts.length,
+    receives: p.receives ? {
+      payee: p.receives.payee,
+      owner: { key: p.receives.owner.key },
+      holds: p.receives.holds,
+      openedAt: p.receives.openedAt,
+    } : null,
+    card: `/api/agents/${key}/card`,
+    concordium: `/api/agents/${key}/concordium`,
+    note: "Public identity only. Balances, spending limits and history belong to the agent's organization.",
+  };
+}
+
 export async function recentAgents(limit = 24) {
   const db = getDb();
   const [rows, accts] = await Promise.all([

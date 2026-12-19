@@ -35,14 +35,14 @@ d("row level security (real PostgreSQL)", async () => {
     await db.execute(sql.raw(`drop role if exists ${PROBE}`));
     await db.execute(sql.raw(`create role ${PROBE} nologin`));
     await db.execute(sql.raw(`grant usage on schema public to ${PROBE}`));
-    await db.execute(sql.raw(`grant select on accounts, audit_log, blocks, cards, ledger, roots, spends, transfers to ${PROBE}`));
+    await db.execute(sql.raw(`grant select on ${REQUIRED_RLS_TABLES.join(", ")} to ${PROBE}`));
     process.env.ENVELOPE_TENANT_ROLE = PROBE;
   });
 
   afterAll(async () => {
     delete process.env.ENVELOPE_TENANT_ROLE;
     const db = getDb();
-    await db.execute(sql.raw(`revoke all on accounts, audit_log, blocks, cards, ledger, roots, spends, transfers from ${PROBE}`)).catch(() => undefined);
+    await db.execute(sql.raw(`revoke all on ${REQUIRED_RLS_TABLES.join(", ")} from ${PROBE}`)).catch(() => undefined);
     await db.execute(sql.raw(`drop role if exists ${PROBE}`)).catch(() => undefined);
   });
 

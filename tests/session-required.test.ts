@@ -27,6 +27,12 @@ const SESSION_READS = [
   "GET /api/bank/transfers/:id",
   "GET /api/cards",
   "GET /api/cards/:id",
+  "GET /api/conversions",
+  "GET /api/conversions/assets",
+  "GET /api/conversions/providers",
+  "GET /api/conversions/quotes/:id",
+  "GET /api/conversions/reviews",
+  "GET /api/conversions/:id",
 ] as const;
 
 d("session-required reads (through the HTTP wrapper)", async () => {

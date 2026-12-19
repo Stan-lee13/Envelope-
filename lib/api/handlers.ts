@@ -23,9 +23,22 @@ import { rail, railMode } from "../rails";
 import { REASON_TEXT } from "../reasons";
 import { demoEnabled, policyFor } from "./route-policy";
 import * as CC from "../concordium/api";
+import * as CV from "../conversion";
+import { conversionTransactionIdentity } from "../accounting/transaction";
+import { listAssets } from "../assets";
 
 /** Demo and simulation routes are development tools; production refuses them, whatever the UI links to. */
 const DEMO_OFF: Output = { status: 404, body: { error: "This demo endpoint is not available in production." } };
+/** Conversions are organization-scoped. The in-browser gateway has no session, so it refuses them instead of crashing. */
+const NO_SESSION: Output = { status: 401, body: { error: "Sign in to use conversions." } };
+
+/** True when the request carries the deployment operator's bearer secret. Used only for deployment-scoped reports. */
+function operatorRequest(headers?: Record<string, string>): boolean {
+  const secret = process.env.ENVELOPE_OPERATOR_SECRET;
+  if (!secret) return false;
+  const got = headers?.authorization ?? "";
+  return got === `Bearer ${secret}`;
+}
 
 export type Input = {
   params: Record<string, string>; body: unknown;
@@ -209,13 +222,13 @@ export const handlers: Record<string, Handler> = {
   /** The same, for schedulers that can only GET (Vercel Cron). */
   "GET /api/sweep": async ({ headers }) => sweepFor(headers),
 
-  "GET /api/proof/:root": async ({ params }) => {
-    const g = await proof(params.root!);
+  "GET /api/proof/:root": async ({ params, scope }) => {
+    const g = await proof(params.root!, undefined, { scope });
     return g ? { body: g } : { status: 404, body: { error: "No such envelope." } };
   },
   /** One payment's path back to the owner, and nothing else about the envelope. This is what a payee can be shown. */
-  "GET /api/proof/:root/:spend": async ({ params }) => {
-    const g = await proof(params.root!, params.spend!);
+  "GET /api/proof/:root/:spend": async ({ params, scope }) => {
+    const g = await proof(params.root!, params.spend!, { scope });
     return g ? { body: g } : { status: 404, body: { error: "No such payment in that envelope." } };
   },
 
@@ -229,9 +242,10 @@ export const handlers: Record<string, Handler> = {
       if (!acct) return { status: KEY.test(key) ? 404 : 400, body: { error: "Not an agent key or a known account number." } };
       key = acct.agent;
     }
-    const p = await G.agentProfile(key);
+    const p = await G.publicAgentProfile(key);
     if (!p) return { status: 404, body: { error: "No agent with that key has been seen by this gateway." } };
-    return { body: { ...p, mode: railMode(), demo: await isDemoAgent(key), bankDemo: await isBankDemoAgent(key), cards: await B.cardsOf(key) } };
+    // Public identity only: balances, ledger, limits, refused requests and card terms belong to the organization.
+    return { body: { ...p, mode: railMode(), demo: await isDemoAgent(key), bankDemo: await isBankDemoAgent(key) } };
   },
 
   /** An agent's record, signed by the gateway so the agent can show it to anyone. */
@@ -316,11 +330,17 @@ export const handlers: Record<string, Handler> = {
     return c ? { body: c } : { status: 404, body: { error: "No such card." } };
   },
   /** The books: every balance, and whether they add up. */
-  // `reserves` is the deployment's provider-level figure (what every balance owes, against PayPal's balance): it
-  // belongs to a provider account, which is a later phase. The balances themselves are the caller's organization's.
-  "GET /api/bank": async ({ scope }) => ({ body: { ...(await B.position(scope)), reserves: await K.reserves() } }),
+  // The organization's own books. The deployment-level provider figures (`reserves`, provider statement) span
+  // every organization and are operator-level reporting: they are only returned with the operator credential.
+  "GET /api/bank": async ({ scope, headers }) => {
+    const operator = operatorRequest(headers);
+    return { body: { ...(await B.position(scope)), scope: scope ? "organization" : "deployment", ...(operator ? { reserves: await K.reserves(), reservesScope: "deployment" } : {}) } };
+  },
   /** PayPal's own statement of the gateway's account, compared line by line with the captures and payouts recorded here. */
-  "GET /api/bank/statement": async () => ({ body: await K.statement() }),
+  "GET /api/bank/statement": async ({ headers }) => {
+    if (!operatorRequest(headers)) return { status: 403, body: { error: "The provider statement is deployment-level and spans every organization, so it needs the operator credential (set ENVELOPE_OPERATOR_SECRET and send it as a bearer token)." } };
+    return { body: { ...(await K.statement()), scope: "deployment" } };
+  },
   /** An agent that kept a payment gives it back: its balance is debited and PayPal refunds the capture to the owner. */
   "POST /api/bank/refund": async ({ body }) => {
     const b = z.object({ signed: z.object({ request: z.any(), sig: z.string() }) }).parse(body);
@@ -330,6 +350,95 @@ export const handlers: Record<string, Handler> = {
   "GET /api/bank/transfers/:id": async ({ params, scope }) => {
     const t = await B.transferById(params.id!, scope);
     return t ? { body: t } : { status: 404, body: { error: "No such transfer." } };
+  },
+
+  // ---- Conversions: human-authorized, organization-scoped (Stage 5) ----
+  // Agents have no conversion route here on purpose. An autonomous agent conversion needs explicit,
+  // asset-aware delegated authority, which the signed Envelope does not express yet.
+  "GET /api/conversions": async ({ scope }) => scope ? { body: { scope: "organization", conversions: await CV.conversionsFor(scope.orgId) } } : NO_SESSION,
+  "GET /api/conversions/reviews": async ({ scope }) => scope ? { body: { scope: "organization", reviews: await CV.conversionReviewsFor(scope.orgId) } } : NO_SESSION,
+  "GET /api/conversions/assets": async () => ({ body: { assets: listAssets() } }),
+  "GET /api/conversions/providers": async () => ({ body: { providers: CV.describeConversionProviders() } }),
+  "POST /api/conversions/quotes": async ({ body, scope }) => {
+    if (!scope) return NO_SESSION;
+    const b = z.object({
+      providerId: z.string().min(1).max(40).optional(),
+      fromAssetId: z.string().min(1).max(120), toAssetId: z.string().min(1).max(120),
+      fromAmountAtomic: z.string().regex(/^\d{1,78}$/),
+    }).parse(body);
+    const r = await CV.requestQuote({ orgId: scope.orgId, providerId: b.providerId, fromAssetId: b.fromAssetId, toAssetId: b.toAssetId, fromAmountAtomic: b.fromAmountAtomic });
+    return { body: { quote: r.quote, conversion: r.conversion, provider: r.provider } };
+  },
+  "GET /api/conversions/quotes/:id": async ({ params, scope }) => {
+    if (!scope) return NO_SESSION;
+    const quote = await CV.quoteById(scope.orgId, params.id!);
+    return quote ? { body: { quote } } : { status: 404, body: { error: "No such quote." } };
+  },
+  /** A person authorizes one quoted conversion. The owner is always the caller's organization, never the body. */
+  "POST /api/conversions/:id/authorize": async ({ params, body, scope }) => {
+    if (!scope) return NO_SESSION;
+    const b = z.object({
+      ref: z.string().trim().min(1).max(200),
+      // The caller must have seen the exact quote they authorize; a changed quote is refused, not silently accepted.
+      expectedQuoteFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+      bounds: z.object({
+        maxFromAtomic: z.string().regex(/^\d{1,78}$/).optional(),
+        maxFeeAtomic: z.string().regex(/^\d{1,78}$/).optional(),
+        minToAtomic: z.string().regex(/^\d{1,78}$/).optional(),
+        maxSlippageBps: z.number().int().min(0).max(10_000).optional(),
+      }).optional(),
+    }).parse(body);
+    const conv = await CV.conversionById(scope.orgId, params.id!);
+    if (!conv) return { status: 404, body: { error: "No such conversion." } };
+    const row = await CV.authorizeConversion({
+      orgId: scope.orgId, quoteId: conv.quoteId, ref: b.ref,
+      owner: { ownerKind: "organization", ownerId: scope.orgId },
+      authorizedBy: scope.userId, expectedQuoteFingerprint: b.expectedQuoteFingerprint, bounds: b.bounds,
+    });
+    return { body: { conversion: row } };
+  },
+  /** Propose returning reserved source funds of a stuck conversion. Needs a second person to approve. */
+  "POST /api/conversions/:id/reviews": async ({ params, body, scope }) => {
+    if (!scope) return NO_SESSION;
+    const b = z.object({
+      action: z.literal("RELEASE"),
+      reason: z.string().trim().min(10).max(500),
+      evidence: z.string().trim().min(10).max(500),
+    }).parse(body);
+    const review = await CV.proposeConversionReview({
+      orgId: scope.orgId, conversionId: params.id!, action: b.action, reason: b.reason, evidence: b.evidence, proposedBy: scope.userId,
+    });
+    return { body: { review } };
+  },
+  /** Approve or reject one proposal. The server refuses the proposer as decider, whatever their role. */
+  "POST /api/conversions/reviews/:id/decide": async ({ params, body, scope }) => {
+    if (!scope) return NO_SESSION;
+    const b = z.object({ decision: z.enum(["APPROVE", "REJECT"]), note: z.string().trim().max(500).optional() }).parse(body);
+    const out = await CV.decideConversionReview({
+      orgId: scope.orgId, reviewId: params.id!, decision: b.decision, note: b.note, decidedBy: scope.userId,
+    });
+    return { body: out };
+  },
+  "POST /api/conversions/:id/reserve": async ({ params, scope }) => {
+    if (!scope) return NO_SESSION;
+    const r = await CV.reserveConversion({ orgId: scope.orgId, conversionId: params.id! });
+    return { body: r };
+  },
+  "POST /api/conversions/:id/execute": async ({ params, scope }) => scope
+    ? { body: { conversion: await CV.executeConversion({ orgId: scope.orgId, conversionId: params.id! }) } }
+    : NO_SESSION,
+  /** Explicit provider read-back. This contacts the provider, so it is its own permission and rate-limited route. */
+  "POST /api/conversions/:id/readback": async ({ params, scope }) => scope
+    ? { body: { conversion: await CV.readConversion({ orgId: scope.orgId, conversionId: params.id! }) } }
+    : NO_SESSION,
+  "GET /api/conversions/:id": async ({ params, scope }) => {
+    if (!scope) return NO_SESSION;
+    const conversion = await CV.conversionById(scope.orgId, params.id!);
+    if (!conversion) return { status: 404, body: { error: "No such conversion." } };
+    const events = await CV.conversionEventsFor(scope.orgId, conversion.id);
+    const reviews = await CV.conversionReviewsFor(scope.orgId, { conversionId: conversion.id });
+    const receiptValid = conversion.receipt ? await CV.verifyConversionReceipt(conversion.receipt) : null;
+    return { body: { scope: "organization", conversion, transaction: conversionTransactionIdentity(conversion), events, reviews, receiptValid, provider: CV.describeConversionProviders().find((p) => p.id === conversion.provider) ?? null } };
   },
 
   /**

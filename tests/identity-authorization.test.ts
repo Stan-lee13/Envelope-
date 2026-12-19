@@ -52,6 +52,22 @@ describe("permission matrix (pure)", () => {
     expect(permissionsFor("unknown-role").size).toBe(0);
   });
 
+  it("keeps conversion execution and conversion review approval in separate roles", () => {
+    for (const p of ["conversion.quote", "conversion.authorize", "conversion.execute", "conversion.readback"] as const) {
+      expect(roleHas("finance", p), p).toBe(true);
+      expect(roleHas("approver", p), p).toBe(false);
+      expect(roleHas("auditor", p), p).toBe(false);
+      expect(roleHas("developer", p), p).toBe(false);
+    }
+    expect(roleHas("finance", "conversion.review.propose")).toBe(true);
+    expect(roleHas("finance", "conversion.review.approve")).toBe(false);
+    expect(roleHas("approver", "conversion.review.approve")).toBe(true);
+    expect(roleHas("approver", "conversion.review.propose")).toBe(false);
+    expect(roleHas("admin", "conversion.review.approve")).toBe(false);
+    expect(roleHas("auditor", "conversion.read")).toBe(true);
+    expect(roleHas("developer", "conversion.read")).toBe(true);
+  });
+
   it("every permission is granted to at least one role", () => {
     const all = new Set(ROLES.flatMap((r) => [...permissionsFor(r)]));
     expect(PERMISSIONS.filter((p) => !all.has(p))).toEqual([]);

@@ -25,8 +25,8 @@
 import { and, asc, eq, sql } from "drizzle-orm";
 import { getDb } from "../db";
 import {
-  assetBalances, conversionEvents, conversionQuotes, conversions,
-  type BalanceOwnerKind, type ConversionQuoteRow, type ConversionRow,
+  assetBalances, conversionEvents, conversionQuotes, conversionReviews, conversions,
+  type BalanceOwnerKind, type ConversionQuoteRow, type ConversionReviewRow, type ConversionRow,
 } from "../db/schema";
 import { UserFacingError } from "../errors";
 import { newId } from "../ids";
@@ -97,9 +97,9 @@ async function appendEvent(q: Q, a: {
 }
 
 async function readConversionRow(q: Q, orgId: string, conversionId: string): Promise<ConversionRow> {
-  const row = await q.query.conversions.findFirst({ where: eq(conversions.id, conversionId) });
+  // Scoped in the query itself: another organization's row is indistinguishable from a missing one.
+  const row = await q.query.conversions.findFirst({ where: and(eq(conversions.id, conversionId), eq(conversions.orgId, orgId)) });
   if (!row) throw new ConversionError("CONVERSION_NOT_FOUND", `No conversion ${conversionId}.`, 404);
-  if (row.orgId !== orgId) throw new ConversionError("WRONG_TENANT", "That conversion belongs to another organization.", 403);
   return row;
 }
 
@@ -107,6 +107,19 @@ function resolveProvider(id: string, override?: ConversionProvider): ConversionP
   const provider = override ?? getConversionProvider(id);
   if (provider.id !== id) throw new ConversionError("PROVIDER_MISMATCH", `The injected provider ${provider.id} does not match ${id}.`, 422);
   return provider;
+}
+
+/** Production may only use a provider that is live (approved credentials and onboarding). Mock stays local/test only. */
+function assertProviderAllowedInProduction(provider: ConversionProvider): void {
+  if (process.env.NODE_ENV === "production" && !provider.live) {
+    throw new ConversionError("LIVE_PROVIDER_REQUIRED", `${provider.label} is a ${provider.mode} provider. Production conversions need an approved live provider, and none is configured.`, 503);
+  }
+}
+
+/** Authorize and reserve move or commit funds to a provider, so production refuses a non-live one there too. */
+function assertRowProviderAllowedInProduction(providerId: string, override?: ConversionProvider): void {
+  if (process.env.NODE_ENV !== "production") return;
+  assertProviderAllowedInProduction(resolveProvider(providerId, override));
 }
 
 // ---------------------------------------------------------------------------
@@ -131,6 +144,7 @@ export type ConversionQuoteResult = {
 export async function requestQuote(input: RequestQuoteInput, deps?: Deps): Promise<ConversionQuoteResult> {
   assertOrg(input.orgId);
   const provider = resolveProvider(input.providerId ?? "mock", deps?.provider);
+  assertProviderAllowedInProduction(provider);
   let from, to;
   try {
     from = requireAssetById(input.fromAssetId);
@@ -204,14 +218,14 @@ export async function authorizeConversion(input: AuthorizeConversionInput, deps?
   assertOrg(input.orgId);
   assertOwner(input.owner.ownerKind, input.owner.ownerId);
   if (typeof input.ref !== "string" || !input.ref.trim() || input.ref.length > 200) throw new ConversionError("REF_REQUIRED", "A conversion authorization needs a reference of at most 200 characters.", 422);
-  const count = await getDb().query.conversions.findFirst({ where: eq(conversions.quoteId, input.quoteId) });
+  const count = await getDb().query.conversions.findFirst({ where: and(eq(conversions.quoteId, input.quoteId), eq(conversions.orgId, input.orgId)) });
   if (!count) throw new ConversionError("QUOTE_NOT_FOUND", `No conversion exists for quote ${input.quoteId}.`, 404);
-  if (count.orgId !== input.orgId) throw new ConversionError("WRONG_TENANT", "That quote belongs to another organization.", 403);
   const now = nowOf(deps);
 
   const outcome = await getDb().transaction(async (tx): Promise<{ expired: true } | { expired: false; row: ConversionRow }> => {
     await lockConversion(tx, input.orgId, count.id);
     const row = await readConversionRow(tx, input.orgId, count.id);
+    assertRowProviderAllowedInProduction(row.provider, deps?.provider);
     if (row.state !== "QUOTED") {
       if (row.state === "AUTHORIZED" && row.ref === input.ref) return { expired: false, row }; // idempotent re-authorization
       throw new ConversionError("INVALID_STATE", `Conversion ${row.id} is ${row.state}; only a QUOTED conversion can be authorized.`, 409);
@@ -221,7 +235,7 @@ export async function authorizeConversion(input: AuthorizeConversionInput, deps?
       await appendEvent(tx, { orgId: input.orgId, conversionId: row.id, eventKey: "expired-before-auth", kind: "state", payload: { state: "EXPIRED" }, note: "Quote expired before authorization." });
       return { expired: true };
     }
-    const quoteRow = await tx.query.conversionQuotes.findFirst({ where: eq(conversionQuotes.id, row.quoteId) });
+    const quoteRow = await tx.query.conversionQuotes.findFirst({ where: and(eq(conversionQuotes.id, row.quoteId), eq(conversionQuotes.orgId, input.orgId)) });
     if (!quoteRow) throw new ConversionError("QUOTE_NOT_FOUND", "The stored quote is missing.", 404);
     if (input.expectedQuoteFingerprint && input.expectedQuoteFingerprint !== quoteRow.fingerprint) {
       throw new ConversionError("CHANGED_QUOTE", "The quote changed: the fingerprint does not match the one the caller expected.", 409);
@@ -311,6 +325,7 @@ export async function reserveConversion(input: { orgId: string; conversionId: st
   const outcome = await getDb().transaction(async (tx): Promise<{ expired: true } | { expired: false; result: ReserveConversionResult }> => {
     await lockConversion(tx, input.orgId, input.conversionId);
     const row = await readConversionRow(tx, input.orgId, input.conversionId);
+    assertRowProviderAllowedInProduction(row.provider, deps?.provider);
     if (row.state === "RESERVED") return { expired: false, result: { conversion: row, entry: null, duplicate: true } };
     if (row.state !== "AUTHORIZED") throw new ConversionError("INVALID_STATE", `Conversion ${row.id} is ${row.state}; only an AUTHORIZED conversion can reserve funds.`, 409);
     const ownerKind = row.ownerKind as BalanceOwnerKind;
@@ -619,6 +634,12 @@ async function applyExecutionOrReadResult(a: {
       const code = result.kind === "rejected" ? result.code : (result.code ?? "PROVIDER_FAILED");
       return failInTx(tx, row, target, { code, message: result.message, providerStatus: result.providerStatus, now, eventKey: eventBase });
     }
+    // A read-back that could not be completed proves nothing about execution: keep the reservation and park IN_DOUBT.
+    if (result.kind === "unavailable") {
+      if (LOCKED_CONVERSION_STATES.has(row.state)) return row;
+      if (!ACTIVE_PROVIDER_STATES.has(row.state)) return row;
+      return parkInTx(tx, row, "IN_DOUBT", { code: result.code ?? "PROVIDER_READ_UNAVAILABLE", message: result.detail, providerStatus: row.providerStatus, now, eventKey: eventBase });
+    }
     if (result.kind === "reversed") {
       if (row.state === "REVERSED" || row.state === "FAILED" || row.state === "REJECTED") return row;
       const reason = result.reason ?? "The provider reversed the conversion.";
@@ -656,6 +677,7 @@ export async function executeConversion(input: { orgId: string; conversionId: st
       // Resolve the provider and check its capability BEFORE changing state: an unconfigured provider or a
       // missing capability must leave the conversion RESERVED with its funds reserved, never stuck in SUBMITTED.
       const provider = resolveProvider(row.provider, deps?.provider);
+      assertProviderAllowedInProduction(provider);
       if (!provider.capabilities.execute) throw new ConversionError("UNSUPPORTED_CAPABILITY", `${provider.label} cannot execute conversions.`);
       if (now.getTime() >= row.expiresAt.getTime()) {
         const releaseEntryId = await releaseReservationInTx(tx, row, "release-expired", now);
@@ -667,7 +689,7 @@ export async function executeConversion(input: { orgId: string; conversionId: st
       }
       const [submitted] = await tx.update(conversions).set({ state: "SUBMITTED", submittedAt: now, updatedAt: now }).where(eq(conversions.id, row.id)).returning();
       await appendEvent(tx, { orgId: input.orgId, conversionId: row.id, eventKey: "submitted", kind: "state", payload: { state: "SUBMITTED" }, note: "Conversion submitted to provider." });
-      const quote = await tx.query.conversionQuotes.findFirst({ where: eq(conversionQuotes.id, row.quoteId) });
+      const quote = await tx.query.conversionQuotes.findFirst({ where: and(eq(conversionQuotes.id, row.quoteId), eq(conversionQuotes.orgId, input.orgId)) });
       if (!quote) throw new ConversionError("QUOTE_NOT_FOUND", "The stored quote is missing.", 404);
       return { kind: "ready", row: submitted ?? row, quote, provider };
     }
@@ -706,7 +728,11 @@ export async function readConversion(input: { orgId: string; conversionId: strin
   try {
     result = await provider.readBack({ reference: row.ref ?? row.id, conversionId: row.id, providerRef: row.providerRef, providerQuoteId: row.providerQuoteId });
   } catch (e) {
-    result = e instanceof ConversionError ? { kind: "failed", code: e.code, message: e.message } : { kind: "timeout" };
+    // A thrown read-back error is NEVER proof of failure. Timeout, transport, auth, configuration and missing
+    // provider records all leave the operation uncertain; only an explicit, confirmed provider rejection releases funds.
+    result = e instanceof ConversionError
+      ? { kind: "unavailable", code: e.code, detail: e.message.slice(0, 500) }
+      : { kind: "unavailable", code: "PROVIDER_READ_UNAVAILABLE", detail: (e instanceof Error ? e.message : "The provider read-back failed.").slice(0, 500) };
   }
   return applyExecutionOrReadResult({ orgId: input.orgId, conversionId: row.id, provider, source: "readback", result, now: nowOf(deps) });
 }
@@ -715,9 +741,136 @@ export async function readConversion(input: { orgId: string; conversionId: strin
 // Reads and receipt verification
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Exception review: two-person release of a stuck reservation
+// ---------------------------------------------------------------------------
+
+export type ReviewDecision = "APPROVE" | "REJECT";
+export type ProposeReviewInput = { orgId: string; conversionId: string; action: "RELEASE"; reason: string; evidence: string; proposedBy: string };
+export type DecideReviewInput = { orgId: string; reviewId: string; decision: ReviewDecision; note?: string; decidedBy: string };
+
+function reviewText(value: unknown, what: string, min: number, max: number): string {
+  if (typeof value !== "string") throw new ConversionError("REVIEW_FIELD_REQUIRED", `${what} is required.`, 422);
+  const s = value.trim();
+  if (s.length < min || s.length > max) throw new ConversionError("REVIEW_FIELD_INVALID", `${what} must be ${min} to ${max} characters.`, 422);
+  return s;
+}
+
+/** A conversion is stuck with its source funds still reserved when it has a reserve entry, no settlement and no release. */
+function hasStuckReservation(row: ConversionRow): boolean {
+  return (row.state === "IN_DOUBT" || row.state === "REVIEW_REQUIRED") && row.reserveEntryId !== null && row.settlementEntryId === null && row.releaseEntryId === null;
+}
+
+/**
+ * Propose returning the reserved source funds of a stuck conversion. This records no money movement yet: a second
+ * person with `conversion.review.approve` must approve it. A settled conversion can never use this path.
+ */
+export async function proposeConversionReview(input: ProposeReviewInput, deps?: Deps): Promise<ConversionReviewRow> {
+  assertOrg(input.orgId);
+  if (input.action !== "RELEASE") throw new ConversionError("UNSUPPORTED_REVIEW_ACTION", "Only a RELEASE review can be proposed.", 422);
+  const reason = reviewText(input.reason, "Reason", 10, 500);
+  const evidence = reviewText(input.evidence, "Evidence", 10, 500);
+  const proposedBy = reviewText(input.proposedBy, "Proposer", 1, 200);
+  const now = nowOf(deps);
+  return getDb().transaction(async (tx) => {
+    await lockConversion(tx, input.orgId, input.conversionId);
+    const row = await readConversionRow(tx, input.orgId, input.conversionId);
+    if (!hasStuckReservation(row)) {
+      if (row.state === "SETTLED" || row.settlementEntryId !== null) {
+        throw new ConversionError("NOT_RELEASABLE", `Conversion ${row.id} is settled or was settled before; its source funds cannot be released by review.`, 409);
+      }
+      throw new ConversionError("NOT_RELEASABLE", `Conversion ${row.id} is ${row.state}; only a conversion with a stuck reservation (IN_DOUBT or REVIEW_REQUIRED) can be reviewed.`, 409);
+    }
+    const open = await tx.query.conversionReviews.findFirst({ where: and(eq(conversionReviews.orgId, input.orgId), eq(conversionReviews.conversionId, row.id), eq(conversionReviews.status, "PROPOSED")) });
+    if (open) throw new ConversionError("REVIEW_ALREADY_OPEN", `Review ${open.id} is already open for conversion ${row.id}.`, 409);
+    const id = newId("crev");
+    const [review] = await tx.insert(conversionReviews).values({
+      id, orgId: input.orgId, conversionId: row.id, action: "RELEASE", status: "PROPOSED",
+      reason, evidence, proposedBy, proposedAt: now, updatedAt: now,
+    }).returning();
+    if (!review) throw new Error("Review insert returned no row.");
+    await appendEvent(tx, {
+      orgId: input.orgId, conversionId: row.id, eventKey: `review-proposed:${id}`, kind: "review",
+      payload: { reviewId: id, action: "RELEASE", proposedBy, reason, evidence },
+      note: `Release of reserved funds proposed: ${reason}`.slice(0, 500),
+    });
+    return review;
+  });
+}
+
+/**
+ * Approve or reject an open review. The approver must be a different person from the proposer, whatever their role.
+ * Approval releases only the reserved source funds and marks the conversion FAILED with the two-person decision recorded.
+ */
+export async function decideConversionReview(input: DecideReviewInput, deps?: Deps): Promise<{ review: ConversionReviewRow; conversion: ConversionRow }> {
+  assertOrg(input.orgId);
+  if (input.decision !== "APPROVE" && input.decision !== "REJECT") throw new ConversionError("INVALID_REVIEW_DECISION", "Decision must be APPROVE or REJECT.", 422);
+  const decidedBy = reviewText(input.decidedBy, "Decider", 1, 200);
+  const note = typeof input.note === "string" ? input.note.trim().slice(0, 500) : "";
+  const now = nowOf(deps);
+  return getDb().transaction(async (tx) => {
+    const review = await tx.query.conversionReviews.findFirst({ where: and(eq(conversionReviews.id, input.reviewId), eq(conversionReviews.orgId, input.orgId)) });
+    if (!review) throw new ConversionError("REVIEW_NOT_FOUND", `No review ${input.reviewId}.`, 404);
+    await lockConversion(tx, input.orgId, review.conversionId);
+    const row = await readConversionRow(tx, input.orgId, review.conversionId);
+    // Re-read under the conversion lock so two concurrent decisions cannot both act on one proposal.
+    const current = await tx.query.conversionReviews.findFirst({ where: and(eq(conversionReviews.id, input.reviewId), eq(conversionReviews.orgId, input.orgId)) });
+    if (!current || current.status !== "PROPOSED") throw new ConversionError("REVIEW_NOT_OPEN", `Review ${input.reviewId} is ${current?.status ?? "missing"}; it is no longer open.`, 409);
+    if (current.proposedBy === decidedBy) {
+      throw new ConversionError("SELF_APPROVAL", "A conversion review needs a second person: the proposer cannot decide their own proposal.", 403);
+    }
+    if (input.decision === "REJECT") {
+      const [updated] = await tx.update(conversionReviews).set({ status: "REJECTED", decidedBy, decidedAt: now, decisionNote: note || null, updatedAt: now }).where(eq(conversionReviews.id, current.id)).returning();
+      await appendEvent(tx, {
+        orgId: input.orgId, conversionId: row.id, eventKey: `review-rejected:${current.id}`, kind: "review",
+        payload: { reviewId: current.id, decision: "REJECT", decidedBy, note }, note: "Release proposal rejected. Reserved funds stay reserved.",
+      });
+      return { review: updated ?? current, conversion: row };
+    }
+    if (!hasStuckReservation(row)) {
+      throw new ConversionError("REVIEW_STALE", `Conversion ${row.id} is now ${row.state}; the proposal no longer applies. Reject it or propose a new review if needed.`, 409);
+    }
+    const releaseEntryId = await releaseReservationInTx(tx, row, `review-release:${current.id}`, now);
+    const message = `Reserved source funds released by two-person review (proposed by ${current.proposedBy}, approved by ${decidedBy}). Evidence: ${current.evidence}`.slice(0, 500);
+    const [updatedConv] = await tx.update(conversions).set({
+      state: "FAILED", releaseEntryId, failureCode: "RELEASED_BY_REVIEW", failureMessage: message, updatedAt: now,
+    }).where(eq(conversions.id, row.id)).returning();
+    const [updatedReview] = await tx.update(conversionReviews).set({ status: "EXECUTED", decidedBy, decidedAt: now, decisionNote: note || null, updatedAt: now }).where(eq(conversionReviews.id, current.id)).returning();
+    await appendEvent(tx, {
+      orgId: input.orgId, conversionId: row.id, eventKey: `review-released:${current.id}`, kind: "state",
+      payload: { state: "FAILED", reviewId: current.id, releaseEntryId, proposedBy: current.proposedBy, decidedBy, evidence: current.evidence },
+      note: "Manual release approved by two people; reserved source funds returned to available.",
+    });
+    return { review: updatedReview ?? current, conversion: updatedConv ?? row };
+  });
+}
+
+export async function conversionReviewById(orgId: string, reviewId: string): Promise<ConversionReviewRow | null> {
+  assertOrg(orgId);
+  return (await getDb().query.conversionReviews.findFirst({ where: and(eq(conversionReviews.id, reviewId), eq(conversionReviews.orgId, orgId)) })) ?? null;
+}
+
+export async function conversionReviewsFor(orgId: string, filter: { conversionId?: string; status?: "PROPOSED" | "REJECTED" | "EXECUTED" } = {}): Promise<ConversionReviewRow[]> {
+  assertOrg(orgId);
+  return getDb().select().from(conversionReviews)
+    .where(and(
+      eq(conversionReviews.orgId, orgId),
+      ...(filter.conversionId ? [eq(conversionReviews.conversionId, filter.conversionId)] : []),
+      ...(filter.status ? [eq(conversionReviews.status, filter.status)] : []),
+    ))
+    .orderBy(asc(conversionReviews.proposedAt)).limit(500);
+}
+
 export async function conversionById(orgId: string, conversionId: string): Promise<ConversionRow | null> {
   assertOrg(orgId);
   const row = await getDb().query.conversions.findFirst({ where: and(eq(conversions.id, conversionId), eq(conversions.orgId, orgId)) });
+  return row ?? null;
+}
+
+/** One immutable quote, scoped to the caller's organization. */
+export async function quoteById(orgId: string, quoteId: string): Promise<ConversionQuoteRow | null> {
+  assertOrg(orgId);
+  const row = await getDb().query.conversionQuotes.findFirst({ where: and(eq(conversionQuotes.id, quoteId), eq(conversionQuotes.orgId, orgId)) });
   return row ?? null;
 }
 
