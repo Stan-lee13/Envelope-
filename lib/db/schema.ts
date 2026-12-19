@@ -830,6 +830,8 @@ export const concordiumPayments = pgTable("concordium_payments", {
   receipt: jsonb("receipt").$type<Record<string, unknown>>(),
   /** Journal entry id posted when this payment settled (Concordium → multi-asset journal). Null when not posted. */
   settlementEntryId: bigint("settlement_entry_id", { mode: "number" }),
+  /** Canonical hash of the wallet payload claimed for settlement. Null until claimed. Used to bind a retry to the first payload. */
+  settlePayloadHash: text("settle_payload_hash"),
   problems: jsonb("problems").$type<Array<{ code: string; detail: string }>>().notNull().default([]),
   createdAt: ts("created_at").notNull().defaultNow(),
   submittedAt: ts("submitted_at"),

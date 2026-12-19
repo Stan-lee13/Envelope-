@@ -581,6 +581,7 @@ export const handlers: Record<string, Handler> = {
   "POST /api/concordium/bindings": CC.createBinding,
   /** Present both proofs against one challenge. */
   "POST /api/concordium/bindings/verify": CC.verifyBinding,
+  "POST /api/concordium/roots": async ({ body, scope }) => scope ? { body: await CC.registerDirectWalletRootEndpoint(body as { chain: unknown; principalName?: string; title?: string }, scope.orgId) } : NO_SESSION,
   /** Record a registration the gateway itself read from the registry and checked. */
   "POST /api/concordium/identities": CC.recordIdentity,
   /** Verify a signed Concordium payment intent, reserve the budget, and ask the signer for a proposal. */

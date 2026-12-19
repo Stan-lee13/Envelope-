@@ -30,7 +30,7 @@ import { amount, declined, isRailError, rail, railCode, railMode, railRef, refId
 import { classifyPayoutItem, mayRetryAutomatically, payoutCameBack } from "../rails/types";
 import { attributePayoutItem } from "./payout-item";
 // Where money actually arrived, per provider and currency (docs/MULTI_RAIL_ACCOUNTING.md).
-import { assetBalancesFor, ensureRailAccount, postCapture, postCaptureSettled, postPayout, postPayoutReturn, postRefund, railAccountIdentity, requireProviderLiquidity } from "../accounting";
+import { assetBalancesFor, ensureRailAccount, postCapture, postCaptureSettled, postPayout, postPayoutReturn, postRefund, provisionAssetAccount, railAccountIdentity, requireProviderLiquidity } from "../accounting";
 import { assertTreasuryPolicy } from "../accounting/policy";
 import { mirrorLegacyUsdLedgerEntry } from "../accounting/legacy-mirror";
 // Receipts are provider-neutral from v2 on; v1 verification is kept for ever (lib/gateway/receipts.ts).
@@ -195,6 +195,13 @@ export async function registerRoot(a: { chain: E.Envelope; principalName: string
       currency: caps.currency, limitMinor: caps.limit, paypalOrderId: refId(auth.orderRef), authorizationId: auth.ref.id, authorizationExpiresAt: auth.expiresAt ? new Date(auth.expiresAt) : null,
     }).returning();
     await tx.insert(blocks).values({ id: b.body.id, rootId: b.body.id, orgId, parentId: null, depth: 0, hash, holder: b.body.holder, holderLabel: b.body.holderLabel, caps, raw: b });
+    // Connect the asset-specific account to the agent identity at seal time, so the treasury shows
+    // per-agent balances for the envelope's currency from the moment it exists. Only when an org is known.
+    if (orgId) {
+      try {
+        await provisionAssetAccount({ orgId, ownerKind: "agent", ownerId: b.body.holder, assetId: `fiat:${caps.currency}` }, tx);
+      } catch { /* asset may not be registered; skip rather than fail the seal */ }
+    }
     return r!;
   }).catch(async (e) => {
     // The hold exists at the rail but could not be recorded: let it go, so it is not left on the owner's funding source.
@@ -1669,26 +1676,27 @@ export async function reconcileTreasury(principal: string) {
  * data and never leave `agentProfile` for an unauthenticated caller.
  */
 export async function publicAgentProfile(key: string) {
-  const p = await agentProfile(key);
-  if (!p) return null;
-  const live = p.accounts.filter((a) => a.state === "LIVE").length;
+  const db = getDb();
+  const [heldRows, acct, countRow] = await Promise.all([
+    db.select().from(blocks).where(eq(blocks.holder, key)).orderBy(desc(blocks.firstSeenAt)).limit(1),
+    db.query.accounts.findFirst({ where: eq(accounts.agent, key) }),
+    db.select({ n: sql<number>`count(*)::int` }).from(blocks).where(eq(blocks.holder, key)),
+  ]);
+  const envelopeCount = countRow[0]?.n ?? 0;
+  if (envelopeCount === 0 && !acct) return null;
+  const firstSeen = [heldRows[0]?.firstSeenAt, acct?.openedAt].filter((x): x is Date => Boolean(x)).sort((a, b) => a.getTime() - b.getTime())[0]!;
   return {
-    key: p.key,
-    account: p.account,
-    label: p.label,
-    firstSeenAt: p.firstSeenAt,
-    active: live > 0,
-    envelopes: p.accounts.length,
-    accounts: p.accounts,
-    balanceMinor: p.balance?.minor ?? null,
-    balanceFrozen: p.balance?.frozen ?? false,
-    perPaymentMinor: p.balance?.perPaymentMinor ?? null,
-    cards: await (await import("./bank")).cardsOf(key),
-    receives: p.receives ? {
-      payee: p.receives.payee,
-      owner: { key: p.receives.owner.key },
-      holds: p.receives.holds,
-      openedAt: p.receives.openedAt,
+    key,
+    account: E.accountNumber(key),
+    label: heldRows[0]?.holderLabel ?? acct?.label ?? key,
+    firstSeenAt: firstSeen.toISOString(),
+    active: envelopeCount > 0,
+    envelopes: envelopeCount,
+    receives: acct ? {
+      payee: E.accountPayee(key),
+      owner: { key: acct.owner },
+      holds: acct.mode === "hold",
+      openedAt: acct.openedAt.toISOString(),
     } : null,
     card: `/api/agents/${key}/card`,
     concordium: `/api/agents/${key}/concordium`,

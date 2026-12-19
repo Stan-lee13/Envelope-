@@ -7,9 +7,9 @@
  *
  * Nothing here writes a PayPal column, and nothing here holds a key.
  */
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { getDb } from "../db";
-import { blocks, concordiumIdentities, concordiumPayments, concordiumWalletBindings, roots } from "../db/schema";
+import { blocks, concordiumIdentities, concordiumPayments, concordiumWalletBindings, roots, type ConcordiumPayment } from "../db/schema";
 import { visibleTo, type TenantScope } from "../db/tenant-context";
 import * as E from "../envelope/core";
 import { newId } from "../ids";
@@ -388,6 +388,23 @@ export async function paymentByIntentHash(hash: string) {
 
 export async function paymentById(id: string) {
   return getDb().query.concordiumPayments.findFirst({ where: eq(concordiumPayments.id, id) });
+}
+
+/**
+ * Atomically claim a payment for one settlement attempt bound to a canonical payload hash.
+ * Returns the claimed row, or null if another attempt already claimed it (or the hash differs).
+ */
+export async function claimSettlement(paymentId: string, payloadHash: string, settleable: ConcordiumPaymentState[]): Promise<ConcordiumPayment | null> {
+  const db = getDb();
+  const [row] = await db.update(concordiumPayments).set({
+    status: "VERIFYING",
+    settlePayloadHash: payloadHash,
+  }).where(and(
+    eq(concordiumPayments.id, paymentId),
+    inArray(concordiumPayments.status, settleable),
+    or(isNull(concordiumPayments.settlePayloadHash), eq(concordiumPayments.settlePayloadHash, payloadHash)),
+  )).returning();
+  return row ?? null;
 }
 
 /** Public, signed-only read of one Concordium payment by id, without organization scoping. */

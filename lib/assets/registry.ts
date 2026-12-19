@@ -163,6 +163,19 @@ export const ASSETS: readonly Asset[] = [
 
 const BY_ID = new Map(ASSETS.map((a) => [a.id, a]));
 const BY_CANONICAL = new Map(ASSETS.map((a) => [a.canonical, a]));
+const RUNTIME_ASSETS: Asset[] = [];
+
+/** Register an asset at runtime (e.g. a Concordium PLT discovered on chain). Idempotent by id. */
+export function registerRuntimeAsset(asset: Asset): Asset {
+  if (BY_ID.has(asset.id)) return BY_ID.get(asset.id)!;
+  if (BY_CANONICAL.has(asset.canonical)) throw new AssetError(`Canonical identifier already registered: ${asset.canonical}`);
+  if (asset.status === "unsupported") throw new AssetError(`Cannot register an unsupported asset: ${asset.id}`);
+  validateAssetShape(asset);
+  BY_ID.set(asset.id, asset);
+  BY_CANONICAL.set(asset.canonical, asset);
+  RUNTIME_ASSETS.push(asset);
+  return asset;
+}
 
 /** Fail at import time if the table itself is malformed. The registry is easier to trust when it checks itself. */
 export function validateAssetRegistry(list: readonly Asset[] = ASSETS): void {
@@ -214,11 +227,19 @@ export function assetByCanonical(canonical: string): Asset | null {
 }
 
 export function listAssets(): Asset[] {
-  return [...ASSETS];
+  return [...ASSETS, ...RUNTIME_ASSETS];
 }
 
 export function assetsOfCategory(category: AssetCategory): Asset[] {
-  return ASSETS.filter((a) => a.category === category);
+  return [...ASSETS, ...RUNTIME_ASSETS].filter((a) => a.category === category);
+}
+
+/** Structural check for a runtime-registered asset. */
+function validateAssetShape(a: Asset): void {
+  if (!a.id || !a.canonical || !a.symbol || !a.name) throw new AssetError("Asset is missing required fields.");
+  if (a.decimals < 0 || a.decimals > 36) throw new AssetError(`Asset decimals out of range: ${a.decimals}`);
+  if (!ASSET_CATEGORIES.includes(a.category)) throw new AssetError(`Unknown asset category: ${a.category}`);
+  if (!ASSET_STATUSES.includes(a.status)) throw new AssetError(`Unknown asset status: ${a.status}`);
 }
 
 /** True only when both values name the same registered asset. */

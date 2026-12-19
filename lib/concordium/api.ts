@@ -282,11 +282,17 @@ export async function settlePayment(input: In, facilitator: Facilitator | null =
   if (!payment || !visibleTo(input.scope, payment.orgId)) return { status: 404, body: { error: "No such payment." } };
   if (payment.direction !== "buyer") return { status: 409, body: { error: "This record is a merchant payment; it is settled by the resource server." } };
   if (payment.status === "FINALIZED") return { body: { paymentId: payment.id, status: payment.status, transaction: payment.transactionHash, duplicate: true } };
+  // An in-doubt payment with no recorded transaction hash cannot be safely re-settled; keep it blocked for recovery.
+  if (payment.status === "IN_DOUBT" && !payment.transactionHash) return { status: 409, body: { error: "This payment is in doubt with no recorded transaction and is blocked for recovery.", paymentId: payment.id } };
   if (!["RESERVED", "AWAITING_SIGNATURE", "SUBMITTED", "VERIFYING", "IN_DOUBT"].includes(payment.status)) return { status: 409, body: { error: `This payment is ${payment.status} and cannot be settled again.`, paymentId: payment.id } };
   const b = z.object({ payload: z.unknown().optional() }).safeParse(input.body ?? {});
   if (!b.success) return { status: 400, body: { error: "Send the payment payload the wallet produced." } };
   const payload = (b.data as { payload?: unknown }).payload;
   if (payload === undefined) return { status: 400, body: { error: "A payment payload is required: the gateway never invents one." } };
+  const payloadHash = await E.sha256(E.canonical(payload));
+  if (payment.settlePayloadHash && payment.settlePayloadHash !== payloadHash) {
+    return { status: 409, body: { error: "This payment was already claimed with a different payload; refusing to settle.", paymentId: payment.id } };
+  }
 
   const config = readConfig();
   const restricted = concordiumPaymentRestriction(config.env);
@@ -344,9 +350,17 @@ export async function settlePayment(input: In, facilitator: Facilitator | null =
     }
     const receipt = buildReceipt(payment.transactionHash, known.payer, true);
     const done = await S.settleAuthority(payment.id, chainIds, amountMinor, { transactionHash: payment.transactionHash, payer: known.payer, finality: "finalized", receipt });
-    return { body: { paymentId: payment.id, status: done?.status ?? "FINALIZED", transaction: payment.transactionHash, finality: "finalized", receipt } };
+    return { body: { paymentId: payment.id, status: done?.status ?? payment.status, transaction: payment.transactionHash, finality: "finalized", receipt } };
   }
 
+  // Atomically claim this payment for one settlement attempt bound to this payload. A concurrent request
+  // with a different payload is refused; a concurrent request with the same payload loses the race and
+  // reads back the current stored state instead of submitting a second external payment.
+  const claimed = await S.claimSettlement(payment.id, payloadHash, ["RESERVED", "AWAITING_SIGNATURE", "SUBMITTED", "VERIFYING", "IN_DOUBT"]);
+  if (!claimed) {
+    const current = await S.paymentById(payment.id);
+    return { status: 409, body: { paymentId: payment.id, status: current?.status ?? payment.status, transaction: current?.transactionHash ?? payment.transactionHash, error: "This payment is already being settled by another request." } };
+  }
   const verify = await facilitator_.verify({ requirements: requirement, payload });
   if (verify.status === "invalid") {
     const released = await S.releaseAuthority(payment.id, chainIds, amountMinor, "FAILED", { allowInDoubt: true });
@@ -399,7 +413,7 @@ export async function settlePayment(input: In, facilitator: Facilitator | null =
   }
   const receipt = buildReceipt(settle.transaction, payer, true);
   const done = await S.settleAuthority(payment.id, chainIds, amountMinor, { transactionHash: settle.transaction, payer, finality: "finalized", receipt });
-  return { body: { paymentId: payment.id, status: done?.status ?? "FINALIZED", transaction: settle.transaction, finality: "finalized", receipt } };
+  return { body: { paymentId: payment.id, status: done?.status ?? payment.status, transaction: settle.transaction, finality: "finalized", receipt } };
 }
 
 /** GET /api/concordium/payments/:id — what this gateway recorded. No live chain read is implied. */
@@ -523,6 +537,12 @@ export async function x402Settle(input: In, facilitator: Facilitator | null = nu
       }
       return { status: 202, body: { paymentId: row.id, status: row.status, transaction: row.transactionHash, finality: chain.status === "pending" ? "pending" : "unknown", duplicate: true, note: "The payment is recorded but not final. The resource is not released yet; retry with the same payload to read it back." } };
     }
+    // A claimed payment with no recorded transaction hash is still recoverable: it never reached an irreversible
+    // provider operation, so the caller may retry the same payload to drive it forward. It must not start a new
+    // (unverified) settlement attempt.
+    if ((row.status === "VERIFYING" || row.status === "IN_DOUBT") && !row.transactionHash) {
+      return { status: 202, body: { paymentId: row.id, status: row.status, duplicate: true, note: "The payment is claimed but has no recorded transaction yet. Retry with the same payload to continue; no new settlement is started." } };
+    }
     return { status: 409, body: {
       paymentId: row.id, status: row.status, transaction: row.transactionHash, duplicate: true,
       error: "This payment payload was already presented. The resource is released once; read the payment's status instead.",
@@ -581,4 +601,9 @@ export async function concordiumStatus(): Promise<Out> {
 /** Public, signed-only read of one Concordium payment by id, without organization scoping. */
 export async function paymentByIdPublic(id: string) {
   return S.paymentByIdPublic(id);
+}
+
+/** Register a direct-wallet (Concordium-funded) root. Org is resolved from the caller's session, never from the body. */
+export async function registerDirectWalletRootEndpoint(input: { chain: unknown; principalName?: string; title?: string }, orgId: string) {
+  return S.registerDirectWalletRoot({ chain: input.chain as E.Envelope, principalName: input.principalName, title: input.title, orgId });
 }
