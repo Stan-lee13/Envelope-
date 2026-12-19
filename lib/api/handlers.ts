@@ -588,6 +588,7 @@ export const handlers: Record<string, Handler> = {
   "POST /api/concordium/payments/prepare": CC.preparePayment,
   /** Ask the facilitator to verify and settle a payment payload, then read its finality. */
   "POST /api/concordium/payments/:id/settle": CC.settlePayment,
+  "POST /api/concordium/payments/:id/reverse": CC.reversePayment,
   /** What this gateway recorded about one chain payment. */
   "GET /api/concordium/payments/:id": CC.paymentStatus,
   /** Merchant side: the 402 that names the price. */

@@ -416,6 +416,20 @@ export async function settlePayment(input: In, facilitator: Facilitator | null =
   return { body: { paymentId: payment.id, status: done?.status ?? payment.status, transaction: settle.transaction, finality: "finalized", receipt } };
 }
 
+/** POST /api/concordium/payments/:id/reverse — reverse a finalized Concordium settlement, posting a reversal journal entry. */
+export async function reversePayment(input: In): Promise<Out> {
+  const payment = await S.paymentById(input.params.id!);
+  if (!payment || !visibleTo(input.scope, payment.orgId)) return { status: 404, body: { error: "No such payment." } };
+  if (payment.direction !== "buyer") return { status: 409, body: { error: "This record is a merchant payment; it is reversed by the resource server." } };
+  if (payment.status !== "FINALIZED") return { status: 409, body: { error: `This payment is ${payment.status} and cannot be reversed.`, paymentId: payment.id } };
+  const b = z.object({ reason: z.string().max(200).optional() }).safeParse(input.body ?? {});
+  if (!b.success) return { status: 400, body: { error: "Invalid request body." } };
+  const reason = (b.data as { reason?: string }).reason;
+  const done = await S.reverseAuthority(payment.id, reason);
+  if (!done) return { status: 409, body: { error: "This payment could not be reversed.", paymentId: payment.id } };
+  return { body: { paymentId: payment.id, status: done.status } };
+}
+
 /** GET /api/concordium/payments/:id — what this gateway recorded. No live chain read is implied. */
 export async function paymentStatus(input: In): Promise<Out> {
   const payment = await S.paymentById(input.params.id!);
