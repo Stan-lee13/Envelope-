@@ -3,10 +3,10 @@
  * rate limiting (lib/api/next.ts); the in-browser gateway (lib/local/router.ts) calls them directly.
  * Nothing in here knows whether it runs on a server or in a browser tab.
  */
-import { asc, desc, eq } from "drizzle-orm";
+import { asc, desc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { getDb } from "../db";
-import { auditLog, roots, spends } from "../db/schema";
+import { auditLog, blocks, journalEntries, journalPostings, roots, spends } from "../db/schema";
 import { visibleTo, type TenantScope } from "../db/tenant-context";
 import { act, attachDemoAgents, BANK_ACTIONS, bankAct, createDemoAgents, DEMO_ACTIONS, demoHello, ensureCounterparty, hasDemoAgents, isBankDemoAgent, isDemoAgent, runTool, TOOL_AGENTS } from "../demo/agents";
 import * as E from "../envelope/core";
@@ -245,7 +245,24 @@ export const handlers: Record<string, Handler> = {
     const payment = await CC.paymentByIdPublic(params.id!);
     if (!payment) return { status: 404, body: { error: "No such Concordium payment." } };
     const tx = concordiumTransactionIdentity(payment);
-    return { body: { scope: "public", payment: { id: payment.id, direction: payment.direction, status: payment.status, network: payment.network, asset: { id: payment.assetId, symbol: payment.assetSymbol, decimals: payment.decimals }, amountAtomic: payment.amountAtomic, transaction: payment.transactionHash, finality: payment.finality, createdAt: payment.createdAt, finalizedAt: payment.finalizedAt }, transaction: publicTransactionIdentity(tx), receipt: payment.receipt ?? null } };
+    // Proof graph: include the recorded authority chain (blocks) and the settlement journal entry with its
+    // postings and whether they balance, so a verifier can follow the payment end to end.
+    const db = getDb();
+    const chainBlocks = payment.chainIds?.length
+      ? await db.select().from(blocks).where(inArray(blocks.id, payment.chainIds))
+      : [];
+    let journal: { entryId: number; kind: string; ref: string; postings: Array<{ accountId: string; assetId: string; atomic: string }>; balanced: boolean } | null = null;
+    if (typeof payment.settlementEntryId === "number") {
+      const entry = await db.query.journalEntries.findFirst({ where: eq(journalEntries.id, payment.settlementEntryId) });
+      if (entry) {
+        const postings = await db.select().from(journalPostings).where(eq(journalPostings.entryId, entry.id));
+        const sums = new Map<string, bigint>();
+        for (const p of postings) sums.set(p.assetId, (sums.get(p.assetId) ?? 0n) + BigInt(String(p.atomic)));
+        const balanced = postings.length > 0 && [...sums.values()].every((v) => v === 0n);
+        journal = { entryId: entry.id, kind: entry.kind, ref: entry.ref, postings: postings.map((p) => ({ accountId: p.accountId, assetId: p.assetId, atomic: String(p.atomic) })), balanced };
+      }
+    }
+    return { body: { scope: "public", payment: { id: payment.id, direction: payment.direction, status: payment.status, network: payment.network, asset: { id: payment.assetId, symbol: payment.assetSymbol, decimals: payment.decimals }, amountAtomic: payment.amountAtomic, transaction: payment.transactionHash, finality: payment.finality, createdAt: payment.createdAt, finalizedAt: payment.finalizedAt }, transaction: publicTransactionIdentity(tx), receipt: payment.receipt ?? null, authority: { rootId: payment.rootId, chainIds: payment.chainIds ?? [], blocks: chainBlocks.map((b) => ({ id: b.id, holder: b.holderLabel, limit: b.caps?.limit ?? null, spent: b.spentMinor, reserved: b.reservedMinor })) }, journal } };
   },
 
   "GET /api/agents": async () => ({ body: { agents: await G.recentAgents(12) } }),
@@ -589,6 +606,8 @@ export const handlers: Record<string, Handler> = {
   /** Ask the facilitator to verify and settle a payment payload, then read its finality. */
   "POST /api/concordium/payments/:id/settle": CC.settlePayment,
   "POST /api/concordium/payments/:id/reverse": CC.reversePayment,
+  "POST /api/concordium/payments/:id/recover": CC.recoverPayment,
+  "POST /api/concordium/recover": CC.recoverInDoubt,
   /** What this gateway recorded about one chain payment. */
   "GET /api/concordium/payments/:id": CC.paymentStatus,
   /** Merchant side: the 402 that names the price. */

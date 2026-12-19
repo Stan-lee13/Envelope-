@@ -188,7 +188,7 @@ export function minorToAtomic(minor: number, decimals: number): string {
  */
 export function concordiumPaymentRestriction(env: Record<string, string | undefined> = process.env): string | null {
   if (env.NODE_ENV === "production" && env.ENVELOPE_CONCORDIUM_PAYMENTS_ENABLED !== "1") {
-    return "Concordium payments are disabled in production by default: settlement is not yet integrated with the asset journal and proof graph. Set ENVELOPE_CONCORDIUM_PAYMENTS_ENABLED=1 only after that integration is complete.";
+    return "Concordium payments are disabled in production by default. Settlement is now posted to the asset journal, proof graph and recovery flows are wired; set ENVELOPE_CONCORDIUM_PAYMENTS_ENABLED=1 to enable them.";
   }
   return null;
 }

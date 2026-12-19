@@ -447,6 +447,61 @@ export async function reversePayment(input: In): Promise<Out> {
   return { body: { paymentId: payment.id, status: done.status } };
 }
 
+/**
+ * POST /api/concordium/payments/:id/recover — read the chain for a payment that is submitted, verifying or in
+ * doubt, and either finalize it (journal + budget) when the chain says finalized, or release it when the chain
+ * says failed. Pending and unknown outcomes keep the reservation. Returns the resulting status.
+ */
+export async function recoverPayment(input: In, facilitator: Facilitator | null = null): Promise<Out> {
+  const payment = await S.paymentById(input.params.id!);
+  if (!payment || !visibleTo(input.scope, payment.orgId)) return { status: 404, body: { error: "No such payment." } };
+  if (payment.direction !== "buyer") return { status: 409, body: { error: "This record is a merchant payment; it is recovered by the resource server." } };
+  if (payment.status === "FINALIZED") return { body: { paymentId: payment.id, status: payment.status, transaction: payment.transactionHash, note: "Already finalized." } };
+  if (payment.status === "FAILED" || payment.status === "EXPIRED") return { body: { paymentId: payment.id, status: payment.status, note: "Nothing to recover." } };
+  if (!payment.transactionHash) return { status: 409, body: { error: "This payment has no recorded transaction hash; it is blocked for recovery.", paymentId: payment.id } };
+  const config = readConfig();
+  const facilitator_ = facilitator ?? (config.network.facilitator ? httpFacilitator(config.network.facilitator) : null);
+  if (!facilitator_) return { status: 503, body: { error: "No facilitator is configured." } };
+  const chain = await facilitator_.status(payment.transactionHash);
+  const chainIds = payment.chainIds ?? [];
+  const amountMinor = payment.amountMinor;
+  if (chain.status === "finalized") {
+    const payer = chain.payer ?? payment.payer;
+    if (payment.account && (!payer || payer !== payment.account)) {
+      await S.updatePayment(payment.id, { status: "IN_DOUBT", problems: [{ code: "PAYER_MISMATCH", detail: `The chain reported payer ${payer ?? "unknown"}, but the intent was signed for ${payment.account}.` }] });
+      return { status: 409, body: { paymentId: payment.id, status: "IN_DOUBT", transaction: payment.transactionHash, error: "Payer mismatch; review required." } };
+    }
+    const receipt = { v: "envelope-concordium-receipt/1", payment: payment.id, settlement: { transaction: payment.transactionHash, status: "finalized", payer, facilitator: facilitator_.id, asOf: new Date().toISOString() }, issuedAt: new Date().toISOString() };
+    const done = await S.settleAuthority(payment.id, chainIds, amountMinor, { transactionHash: payment.transactionHash, payer, finality: "finalized", receipt: receipt as unknown as Record<string, unknown> });
+    return { body: { paymentId: payment.id, status: done?.status ?? payment.status, transaction: payment.transactionHash, finality: "finalized" } };
+  }
+  if (chain.status === "failed") {
+    const released = await S.releaseAuthority(payment.id, chainIds, amountMinor, "FAILED", { allowInDoubt: true });
+    return { status: 402, body: { paymentId: payment.id, status: released?.status ?? payment.status, transaction: payment.transactionHash, error: chain.reason } };
+  }
+  if (chain.status === "pending") {
+    await S.updatePayment(payment.id, { status: "SUBMITTED", finality: "pending" });
+    return { status: 202, body: { paymentId: payment.id, status: "SUBMITTED", transaction: payment.transactionHash, finality: "pending", note: "Submitted and not yet final." } };
+  }
+  // unavailable or not_found: keep the reservation.
+  await S.updatePayment(payment.id, { status: "IN_DOUBT", problems: [{ code: chain.status === "not_found" ? "TRANSACTION_NOT_FOUND" : "FINALITY_UNKNOWN", detail: chain.status === "not_found" ? "The facilitator does not report this transaction yet." : chain.reason }] });
+  return { status: 202, body: { paymentId: payment.id, status: "IN_DOUBT", transaction: payment.transactionHash, error: "Finality unknown; reservation kept." } };
+}
+
+/**
+ * POST /api/concordium/recover — sweep in-doubt/submitted/verifying payments, reading the chain for each.
+ * Returns the list of payments that changed state.
+ */
+export async function recoverInDoubt(input: In, facilitator: Facilitator | null = null): Promise<Out> {
+  const rows = await S.inDoubtPayments(100);
+  const results: Array<{ id: string; status: string }> = [];
+  for (const p of rows) {
+    const r = await recoverPayment({ params: { id: p.id }, body: {}, scope: input.scope } as In, facilitator).catch(() => null);
+    if (r) results.push({ id: p.id, status: (r.body as { status?: string })?.status ?? p.status });
+  }
+  return { body: { recovered: results.length, results } };
+}
+
 /** GET /api/concordium/payments/:id — what this gateway recorded. No live chain read is implied. */
 export async function paymentStatus(input: In): Promise<Out> {
   const payment = await S.paymentById(input.params.id!);

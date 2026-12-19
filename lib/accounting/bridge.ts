@@ -22,7 +22,7 @@
  */
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { getDb } from "../db";
-import { accounts, assetBalances, journalEntries, legacyUsdBridge, roots, type LegacyUsdBridgeRow } from "../db/schema";
+import { accounts, assetBalances, concordiumPayments, journalEntries, legacyUsdBridge, roots, type LegacyUsdBridgeRow } from "../db/schema";
 import { UserFacingError } from "../errors";
 import { assetBalancesFor, fundAssetAccount, reconcileAssetJournal, type AssetBalanceView, type JournalReconciliation } from "./journal";
 import { LEGACY_MIRROR_METADATA } from "./legacy-mirror";
@@ -543,6 +543,15 @@ export async function unifiedReconciliation(orgId: string): Promise<UnifiedRecon
       add("legacy_bridge_orphaned", "warning", `Bridge record for agent ${b.agent} has no legacy account in this organization. Its asset-journal balance is still counted once from the journal.`, b.agent);
     }
   }
+
+  // 3c. Concordium payments: finalized payments must have a settlement journal entry; reversed ones a reversal.
+  const ccpRows = await db.select().from(concordiumPayments).where(eq(concordiumPayments.orgId, orgId));
+  const finalizedWithoutEntry = ccpRows.filter((p) => p.status === "FINALIZED" && !p.settlementEntryId);
+  for (const p of finalizedWithoutEntry) add("concordium_finalized_no_journal", "error", `Concordium payment ${p.id} is finalized but has no settlement journal entry.`, p.id);
+  const inDoubt = ccpRows.filter((p) => p.status === "IN_DOUBT");
+  if (inDoubt.length) add("concordium_in_doubt", "warning", `${inDoubt.length} Concordium payment(s) are in doubt and need recovery.`, null);
+  const failed = ccpRows.filter((p) => p.status === "FAILED");
+  if (failed.length) add("concordium_failed", "info", `${failed.length} Concordium payment(s) failed or were reversed.`, null);
 
   // 4. Provider positions: negative, unverified, fees and pending are reported, never hidden.
   for (const p of providerPositions) {

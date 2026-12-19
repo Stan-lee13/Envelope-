@@ -557,3 +557,8 @@ export async function paymentsVisible(scope: TenantScope | null | undefined, lim
   const rows = await getDb().select().from(concordiumPayments).orderBy(desc(concordiumPayments.createdAt)).limit(limit);
   return rows.filter((r) => visibleTo(scope, r.orgId));
 }
+
+/** Payments that may still resolve on the chain: submitted, verifying, or in doubt. Used by the recovery sweep. */
+export async function inDoubtPayments(limit = 100): Promise<ConcordiumPayment[]> {
+  return getDb().select().from(concordiumPayments).where(inArray(concordiumPayments.status, ["SUBMITTED", "VERIFYING", "IN_DOUBT"])).orderBy(desc(concordiumPayments.createdAt)).limit(limit);
+}
