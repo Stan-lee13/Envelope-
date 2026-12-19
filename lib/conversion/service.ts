@@ -1042,6 +1042,12 @@ export async function conversionById(orgId: string, conversionId: string): Promi
   return row ?? null;
 }
 
+/** Public, signed-only read of one conversion by id, without organization scoping. Returns the same row; callers must project it before exposing tenant data. */
+export async function conversionByIdPublic(conversionId: string): Promise<ConversionRow | null> {
+  const row = await getDb().query.conversions.findFirst({ where: eq(conversions.id, conversionId) });
+  return row ?? null;
+}
+
 /** One immutable quote, scoped to the caller's organization. */
 export async function quoteById(orgId: string, quoteId: string): Promise<ConversionQuoteRow | null> {
   assertOrg(orgId);

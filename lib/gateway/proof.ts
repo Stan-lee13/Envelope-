@@ -190,7 +190,8 @@ export async function proof(rootId: string, onlySpend?: string, opts: { scope?: 
       facts: ([
         ["Asked by", s.leafLabel],
         ["Payee", s.payeeAgent ? `${payeeName}, account ${s.payee}` : s.payee],
-        ["Purpose", s.purpose + (s.memo ? ` · ${s.memo}` : "")],
+        ["Purpose", s.purpose],
+        ...(s.memo ? [["Note", s.memo] as [string, string]] : []),
         ...(s.agentNote ? [["The agent's stated reason", `“${s.agentNote}” (stored for the owner; the gateway never reads it)`] as [string, string]] : []),
         ...(promise ? [["What a set-aside is", "money reserved at every level so nothing else can spend it. It is not a payment and not escrow: the owner can still revoke."] as [string, string], ["Held until", when(s.promiseExpiresAt)!]] : []),
         ...(promise && s.promiseNote?.releaseBy ? [["Can only be released by", approval ? `${root.principalName}, the owner (over the approval threshold)` : `the key ${E.fingerprint(s.promiseNote.releaseBy)}`] as [string, string]] : []),

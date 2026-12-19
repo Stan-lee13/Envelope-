@@ -130,6 +130,7 @@ export const ROUTE_POLICY: Readonly<Record<string, RoutePolicy>> = {
   // ---- Proofs and public profiles ----
   "GET /api/proof/:root": { category: "public", permission: null, enforcement: "enforced", note: "Signed authority and payment evidence. Callers without a session in the envelope's organization get the sanitized public projection: no refusals, payee balances/cards/transfers, free-text memos, or live provider authorization ids." },
   "GET /api/proof/:root/:spend": { category: "public", permission: null, enforcement: "enforced", note: "One payment's path back to the owner, with the same public/own-organization projection." },
+  "GET /api/proof/conversion/:id": { category: "public", permission: null, enforcement: "enforced", note: "Signed-only conversion evidence: the gateway's signed receipt, its verification result and the public transaction identity. No organization records or accounting ids are exposed." },
   "GET /api/agents": { category: "public", permission: null, enforcement: "enforced", note: "Recently seen agents, as already published." },
   "GET /api/agents/:key": { category: "public", permission: null, enforcement: "enforced", note: "Public agent profile by key or account number." },
   "GET /api/agents/:key/reference": { category: "public", permission: null, enforcement: "enforced", note: "Gateway-signed reference." },

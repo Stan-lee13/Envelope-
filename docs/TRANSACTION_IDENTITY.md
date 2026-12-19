@@ -10,7 +10,7 @@ operation across the layers that record it.
 | Provider | rail name and provider references (capture, payout, item, payout transaction, refund) | provider id and provider reference |
 | Accounting | journal entry ids — currently empty: PayPal flows do not post to the multi-asset journal yet | reserve, release, settlement and reversal journal entry ids |
 | Receipt | receipt version, signing gateway, whether signed | conversion receipt version, gateway, whether signed |
-| Proof | `/api/proof/<root>/<spend>` | null (conversion evidence is the signed receipt and event trail) |
+| Proof | `/api/proof/<root>/<spend>` | `/api/proof/conversion/<conversionId>` (signed-only conversion evidence) |
 
 Rules:
 

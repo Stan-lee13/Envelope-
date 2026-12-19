@@ -89,7 +89,7 @@ export function conversionTransactionIdentity(c: Pick<ConversionRow,
     provider: { rail: c.provider, externalRefs },
     accounting: { journalEntryIds },
     receipt: receiptMeta(c.receipt),
-    proofPath: null,
+    proofPath: `/api/proof/conversion/${encodeURIComponent(c.id)}`,
   };
 }
 

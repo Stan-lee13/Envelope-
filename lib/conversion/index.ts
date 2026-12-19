@@ -22,7 +22,7 @@ export {
   type FlutterwaveRawQuote, type FlutterwaveRawRead, type FlutterwaveTransport, type FlutterwaveTransportErrorCode,
 } from "./flutterwave-provider";
 export {
-  authorizeConversion, conversionById, conversionByRef, conversionEventsFor, conversionReviewById, conversionReviewsFor, conversionsFor,
+  authorizeConversion, conversionById, conversionByIdPublic, conversionByRef, conversionEventsFor, conversionReviewById, conversionReviewsFor, conversionsFor,
   decideConversionReview, executeAgentConversion, executeConversion, proposeConversionReview, quoteById, readConversion, requestQuote, reserveConversion, verifyConversionReceipt,
   type AgentConversionInput, type AuthorizeConversionInput, type ConversionQuoteResult, type DecideReviewInput, type ProposeReviewInput, type RequestQuoteInput, type ReserveConversionResult, type ReviewDecision,
 } from "./service";

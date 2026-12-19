@@ -24,7 +24,7 @@ import { REASON_TEXT } from "../reasons";
 import { demoEnabled, policyFor } from "./route-policy";
 import * as CC from "../concordium/api";
 import * as CV from "../conversion";
-import { conversionTransactionIdentity } from "../accounting/transaction";
+import { conversionTransactionIdentity, publicTransactionIdentity } from "../accounting/transaction";
 import * as ACC from "../accounting/bridge";
 import { listAssets } from "../assets";
 
@@ -231,6 +231,14 @@ export const handlers: Record<string, Handler> = {
   "GET /api/proof/:root/:spend": async ({ params, scope }) => {
     const g = await proof(params.root!, params.spend!, { scope });
     return g ? { body: g } : { status: 404, body: { error: "No such payment in that envelope." } };
+  },
+  /** Signed-only conversion evidence: the gateway's signed receipt, its verification result and the public transaction identity. No organization records or accounting ids are exposed. */
+  "GET /api/proof/conversion/:id": async ({ params }) => {
+    const conversion = await CV.conversionByIdPublic(params.id!);
+    if (!conversion) return { status: 404, body: { error: "No such conversion." } };
+    const receiptValid = conversion.receipt ? await CV.verifyConversionReceipt(conversion.receipt) : null;
+    const tx = conversionTransactionIdentity(conversion);
+    return { body: { scope: "public", conversion: { id: conversion.id, state: conversion.state, provider: conversion.provider, providerRef: conversion.providerRef, fromAssetId: conversion.fromAssetId, toAssetId: conversion.toAssetId, createdAt: conversion.createdAt, expiresAt: conversion.expiresAt }, transaction: publicTransactionIdentity(tx), receipt: conversion.receipt ?? null, receiptValid, provider: CV.describeConversionProviders().find((p) => p.id === conversion.provider) ?? null } };
   },
 
   "GET /api/agents": async () => ({ body: { agents: await G.recentAgents(12) } }),
