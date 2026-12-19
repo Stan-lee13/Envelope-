@@ -25,6 +25,7 @@ import { demoEnabled, policyFor } from "./route-policy";
 import * as CC from "../concordium/api";
 import * as CV from "../conversion";
 import { conversionTransactionIdentity } from "../accounting/transaction";
+import * as ACC from "../accounting/bridge";
 import { listAssets } from "../assets";
 
 /** Demo and simulation routes are development tools; production refuses them, whatever the UI links to. */
@@ -340,6 +341,12 @@ export const handlers: Record<string, Handler> = {
   "GET /api/bank/statement": async ({ headers }) => {
     if (!operatorRequest(headers)) return { status: 403, body: { error: "The provider statement is deployment-level and spans every organization, so it needs the operator credential (set ENVELOPE_OPERATOR_SECRET and send it as a bearer token)." } };
     return { body: { ...(await K.statement()), scope: "deployment" } };
+  },
+  /** Read-only unified reconciliation: legacy books, provider positions and asset journal, side by side. Posts nothing. */
+  "GET /api/accounting/reconciliation": async ({ scope, headers }) => {
+    if (!scope) return { status: 401, body: { error: "Sign in to read reconciliation." } };
+    const org = await ACC.unifiedReconciliation(scope.orgId);
+    return { body: { ...org, ...(operatorRequest(headers) ? { deployment: await ACC.deploymentReconciliation() } : {}) } };
   },
   /** An agent that kept a payment gives it back: its balance is debited and PayPal refunds the capture to the owner. */
   "POST /api/bank/refund": async ({ body }) => {

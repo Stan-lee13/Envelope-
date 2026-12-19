@@ -91,9 +91,15 @@ spendable          = available − feesMinor
 ```
 
 Fees live in their own bucket because a fee is money the provider took, not money the organization can
-spend. Mixing them is exactly how a fee becomes phantom liquidity. `liquidityAt()` and
-`requireProviderLiquidity()` compute spendable as `available + fees` — net of what has already been
-taken.
+spend. Mixing them is exactly how a fee becomes phantom liquidity. `liquidityAt()` and `requireProviderLiquidity()` compute
+spendable as `available − fees − unverified − buffer` — net of what has already been taken, net of movements
+whose provider account is not established, and net of any operator-configured minimum buffer.
+
+The minimum buffer is set explicitly, never inferred: `ENVELOPE_LIQUIDITY_BUFFER_<CURRENCY>_MINOR` (fallback
+`ENVELOPE_LIQUIDITY_BUFFER_MINOR`), in minor units of that provider account. Unset means zero. A malformed value
+fails closed with HTTP 503 before a payout. `lib/accounting/liquidity.ts` holds the pure arithmetic
+(`spendableAtProvider`, `assessLiquidity`) and the parser (`parseLiquidityBuffer`). The read-only reconciliation
+view in `lib/accounting/bridge.ts` reports recorded fees and the configured buffer beside the three books.
 
 ## 3. The dimensions, explicitly
 

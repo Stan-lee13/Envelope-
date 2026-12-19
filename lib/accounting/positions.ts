@@ -34,6 +34,7 @@ import {
 import { UserFacingError } from "../errors";
 import { rail } from "../rails";
 import { assertTreasuryPolicy, treasuryMeaning, treasuryMode } from "./policy";
+import { assessLiquidity, liquidityBufferMinor } from "./liquidity";
 
 export type Custody = "provider" | "gateway-ledger" | "safeguarded-partner";
 
@@ -296,16 +297,13 @@ export async function liquidityAt(a: { owner?: string | null; rail: string; curr
   const p = await positionOf(a.owner ?? null, a.rail, a.currency);
   // A fee the provider already took is not money that can be paid out, and neither is a movement whose
   // provider account was never established: it cannot be shown to be the money the payout would leave from.
-  const spendable = p.availableMinor - p.feesMinor - p.unverifiedMinor;
-  const ok = spendable >= a.amountMinor;
-  const detail = ok
-    ? `${spendable} minor units settled at ${a.rail} in ${a.currency}`
-    : `${a.rail} holds ${p.availableMinor} minor units available in ${a.currency}` +
-      (p.pendingMinor ? `, ${p.pendingMinor} still pending` : "") +
-      (p.feesMinor ? `, ${p.feesMinor} taken in fees` : "") +
-      (p.unverifiedMinor ? `, ${p.unverifiedMinor} recorded without the provider's account identity (unverified, so not spendable)` : "") +
-      `, leaving ${spendable}; ${a.amountMinor} was asked for`;
-  return { ok, availableMinor: spendable, pendingMinor: p.pendingMinor, detail };
+  // An operator-configured minimum buffer is held back too (see ./liquidity); unset means zero, and a
+  // malformed setting fails closed.
+  const guard = assessLiquidity({
+    rail: a.rail, currency: a.currency, availableMinor: p.availableMinor, pendingMinor: p.pendingMinor,
+    feesMinor: p.feesMinor, unverifiedMinor: p.unverifiedMinor, bufferMinor: liquidityBufferMinor(a.currency), amountMinor: a.amountMinor,
+  });
+  return { ok: guard.ok, availableMinor: guard.spendableMinor, pendingMinor: p.pendingMinor, detail: guard.detail };
 }
 
 /**

@@ -26,17 +26,33 @@ The identity proves that a payment or conversion is traceable to one reference. 
 make two accounting books agree. A payment's `accounting.journalEntryIds` stays empty until a safe journal
 integration exists for that rail. It is shown as empty on purpose, not filled with a guessed entry.
 
+## Unified reconciliation and liquidity guard (Stage 2, second slice)
+
+- **Read-only unified reconciliation** (`lib/accounting/bridge.ts`, `GET /api/accounting/reconciliation`): compares
+  the three books for one organization side by side — legacy internal (`accounts.balance_minor`, `ledger`),
+  attributed provider positions (`position_entries`), and the asset journal (`asset_balances` plus
+  `reconcileAssetJournal`). It posts nothing, nets nothing and merges nothing. Every difference is a finding
+  (`error`, `warning` or `info`) with `ok` false when any error exists.
+- **Legacy USD bridge preview:** `planLegacyUsdBridge` / `previewLegacyUsdBridge` define the canonical mapping
+  `legacy agent account USD minor units → asset owner { agent, agent } on fiat:USD` (2 decimals, so 1 minor unit =
+  1 atomic unit) and the deterministic opening reference `legacy-usd-opening:<agent>`. A legacy balance that is not
+  in the journal is shown as `opening_needed` with `write: "none"`; the preview never posts the entry. The
+  route exposes the preview so the mapping can be reviewed against real data before any migration writes true.
+- **Minimum liquidity buffer:** `ENVELOPE_LIQUIDITY_BUFFER_<CURRENCY>_MINOR` (fallback
+  `ENVELOPE_LIQUIDITY_BUFFER_MINOR`) is subtracted from spendable liquidity before a payout
+  (`assessLiquidity` in `lib/accounting/liquidity.ts`). Unset means zero; a malformed value fails closed (503).
+  No fee rate or reserve percentage is inferred. Recorded fees still sit in their own `fee` bucket.
+- **Operator view:** the same route returns deployment-wide positions and totals only when the request carries
+  the operator bearer secret (`ENVELOPE_OPERATOR_SECRET`), labelled `scope: "deployment"`.
+
 ## Next Stage 2 items
 
-1. **Safe PayPal journal integration.** The legacy `position_entries` and `ledger` records are the current books
-   for PayPal flows. The multi-asset journal is not yet authoritative for them. Before posting captures, payouts or
-   refunds to the asset journal, define the canonical owner/account mapping and the opening entries, then prove a
-   transaction is not counted in both systems. Until then, the journal remains authoritative for conversions and
+1. **Post the legacy USD bridge (controlled migration).** Review the preview against real accounts, then post
+   opening entries with the deterministic references in one idempotent, verified migration and prove a
+   transaction cannot be counted in both books. Until then the journal remains authoritative for conversions and
    internal asset balances only.
-2. **Provider fee and liquidity accounting.** Fees are recorded on the provider position (`postFee`) and read
-   during statement reconciliation, but there is no reserved fee buffer or minimum liquidity rule. Add those with
-   real provider data, not invented rates.
-3. **Unified reconciliation.** Report legacy ledger balances, provider positions and asset journal balances side
-   by side, with explicit discrepancies and attribution. Do not net or merge them silently.
-4. **Asset-aware authority.** The signed Envelope carries fiat-style caps. Autonomous agent conversions and
-   non-fiat agent spending need a versioned, signed authority that names asset, network, provider and fee ceiling.
+2. **Asset-aware authority.** The signed Envelope carries fiat-style caps. Autonomous agent conversions and
+   non-fiat agent spending need a versioned, signed authority that names asset, network, provider and fee ceiling
+   (Stage 8.2 / 4.3), before any autonomous agent conversion route is exposed.
+3. **Fees and float:** fee exposure is visible in the position and reconciliation, but no fee rate is inferred;
+   fee recovery or a provider-specific reserve needs real provider data.

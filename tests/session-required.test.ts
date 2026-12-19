@@ -24,6 +24,7 @@ const SESSION_READS = [
   "GET /api/spends/:id/evidence",
   "GET /api/bank",
   "GET /api/bank/statement",
+  "GET /api/accounting/reconciliation",
   "GET /api/bank/transfers/:id",
   "GET /api/cards",
   "GET /api/cards/:id",

@@ -83,11 +83,20 @@ No migrations were added. No existing tests were removed or weakened.
 - **Migration count:** 23 files (`0000`–`0022`).
 - **Tests:** added DB tests for production refusal at authorize/reserve and for the full review workflow (self-approval refused, reject keeps reserve, approve releases once, settled conversion refused); pure test for transaction identity; review routes added to route-policy and session-required checks. Truncation lists updated for `conversion_reviews`.
 
+## C5. Stage 2 continuation — unified reconciliation, bridge preview and liquidity buffer (fifth pass)
+
+- **Unified read-only reconciliation:** `lib/accounting/bridge.ts` compares legacy internal balances (`accounts`, `ledger`), attributed provider positions (`position_entries`) and the asset journal (`asset_balances` + `reconcileAssetJournal`) side by side. It never merges or nets them; each difference is a finding (`error`/`warning`/`info`) and `ok` is false when any error exists. Findings cover legacy ledger mismatch, non-USD legacy ledger, asset-journal findings, bridge differences, negative/unverified provider positions, recorded fees and provider liquidity shortfall.
+- **Legacy USD bridge preview:** canonical mapping is `legacy agent account USD minor units → asset owner { agent, agent } on fiat:USD` (2 decimals, exact 1:1 atomic mapping) with deterministic opening reference `legacy-usd-opening:<agent>`. The preview reports `opening_needed` and `write: "none"`; it posts nothing. Posting the real bridge remains a controlled, reviewed migration, not part of this pass.
+- **Explicit minimum liquidity buffer:** `lib/accounting/liquidity.ts` adds `ENVELOPE_LIQUIDITY_BUFFER_<CURRENCY>_MINOR` / `ENVELOPE_LIQUIDITY_BUFFER_MINOR` (unset = 0, malformed = 503). `spendable = available − fees − unverified − buffer`; `liquidityAt` and `requireProviderLiquidity` use it. No fee rate or reserve percentage is inferred.
+- **Operator route:** `GET /api/accounting/reconciliation` is a session route with `statement.read` (`lib/api/route-policy.ts`, route matrix regenerated, `SESSION_READS` updated). An organization gets only its own three-book view; deployment-wide positions/totals need `ENVELOPE_OPERATOR_SECRET` and are labelled `scope: "deployment"`.
+- **Tests:** `tests/unified-reconciliation.test.ts` has pure tests for buffer parsing, spendable arithmetic, bridge mapping and the route classification, plus real-PostgreSQL tests for the preview/reconciliation and the buffer guard (skipped locally without `TEST_DATABASE_URL`).
+
 ## D. Verification
 
 - `npm run lint` (`tsc --noEmit`): passed.
-- `npm test`: 17 files passed / 39 skipped; 305 tests passed / 308 skipped. Skipped suites require `TEST_DATABASE_URL` (no PostgreSQL available in this environment).
+- `npm test`: 18 files passed / 39 skipped; 314 tests passed / 315 skipped (629 total). Skipped suites require `TEST_DATABASE_URL` (no PostgreSQL available in this environment). This includes the new pure tests in `tests/unified-reconciliation.test.ts`; its 3 database tests were skipped here.
 - `npm run build`: passed.
+- Route matrix regenerated with `npx tsx scripts/route-matrix.ts`.
 - Not run here: `npm run test:concurrency`, `npm run db:upgrade-check`, real PostgreSQL 16/18 acceptance. Run via the existing CI workflow.
 
 ## E. Remaining risks (do not enable live customer funds)
