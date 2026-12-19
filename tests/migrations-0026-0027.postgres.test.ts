@@ -32,4 +32,13 @@ d("migrations 0026 and 0027 (real PostgreSQL)", async () => {
     expect(cols[0]!.data_type).toBe("text");
     expect(cols[0]!.is_nullable).toBe("YES");
   });
+
+  it("0028 binds settlement_entry_id to journal_entries via FK", async () => {
+    const fks = (await getDb().execute(sql`
+      select constraint_name from information_schema.table_constraints
+      where table_schema = 'public' and table_name = 'concordium_payments' and constraint_type = 'FOREIGN KEY'
+        and constraint_name = 'concordium_payments_settlement_entry_id_fk'
+    `)) as unknown as Array<{ constraint_name: string }>;
+    expect(fks).toHaveLength(1);
+  });
 });

@@ -197,6 +197,14 @@
       "when": 1811000000000,
       "tag": "0027_concordium_settle_claim",
       "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1812000000000,
+      "tag": "0028_concordium_settlement_entry_fk",
+      "breakpoints": true,
+      "hash": "d7456dacb3eae34b81ed6f1d6f0d017dd27b4a504eb08d53c49738fe35dd74bc"
     }
   ]
 }
