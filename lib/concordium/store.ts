@@ -16,7 +16,7 @@ import { newId } from "../ids";
 import type { ConcordiumPaymentState } from "../db/schema";
 import type { SigningFacts, SigningGate } from "./authorization";
 import { readNetworkConfig } from "./config";
-import { postJournalEntry, ensureLedgerAccount } from "../accounting/journal";
+import { postJournalEntry, ensureLedgerAccount, provisionAssetAccount } from "../accounting/journal";
 
 type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -304,16 +304,24 @@ export async function settleAuthority(paymentId: string, chainIds: string[], amo
       const registryAssetId = concordiumRegistryAssetId(changed.network, changed.assetId);
       if (registryAssetId) {
         const amountAtomic = BigInt(changed.amountAtomic);
-        const outbound = await ensureLedgerAccount({ orgId: changed.orgId, code: `concordium:outbound:${registryAssetId}`, name: `Concordium outbound ${changed.assetSymbol}`, type: "clearing", assetId: registryAssetId }, tx);
-        const inbound = await ensureLedgerAccount({ orgId: changed.orgId, code: `concordium:inbound:${changed.assetSymbol}`, name: `Concordium inbound ${changed.assetSymbol}`, type: "clearing", assetId: registryAssetId }, tx);
+        // Owner-liability account: what the gateway owes the owner (the agent when one is recorded, otherwise
+        // the organization). Spending decreases the owner's available balance.
+        const ownerKind = changed.agentKey ? "agent" : "organization";
+        const ownerId = changed.agentKey ? changed.agentKey : changed.orgId!;
+        const owner = await provisionAssetAccount({ orgId: changed.orgId, ownerKind, ownerId, assetId: registryAssetId }, tx);
+        // External-settlement account: records CCD settled on the external chain (not held by the gateway).
+        const external = await ensureLedgerAccount({
+          orgId: changed.orgId, code: `concordium:external-settlement:${registryAssetId}`,
+          name: `Concordium external settlement ${changed.assetSymbol}`, type: "asset", assetId: registryAssetId,
+        }, tx);
         const posted = await postJournalEntry({
           orgId: changed.orgId,
           kind: "transfer",
           ref: `concordium:${changed.id}:settle`,
           description: `Concordium payment ${changed.id} settled on ${changed.network}`,
           postings: [
-            { accountId: outbound.id, assetId: registryAssetId, atomic: amountAtomic, memo: "Concordium outbound" },
-            { accountId: inbound.id, assetId: registryAssetId, atomic: -amountAtomic, memo: "Concordium inbound" },
+            { accountId: owner.accounts.available, assetId: registryAssetId, atomic: amountAtomic, memo: "owner available out" },
+            { accountId: external.id, assetId: registryAssetId, atomic: -amountAtomic, memo: "external settlement" },
           ],
           metadata: { paymentId: changed.id, transactionHash: changed.transactionHash, network: changed.network, assetId: changed.assetId, recipient: changed.recipient },
         }, tx);
