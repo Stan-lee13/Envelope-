@@ -1568,6 +1568,20 @@ export async function verifyReference(r: Reference): Promise<boolean> {
 const SETTLED = ["PAID", "UNCLAIMED", "PAYOUT_PENDING"];
 
 /** Everything one owner's key has sealed: what PayPal is holding, what agents spent, what is set aside, and who did what. */
+function summarizeAssetBalances(balances: Awaited<ReturnType<typeof assetBalancesFor>>) {
+  const byAsset = new Map<string, { assetId: string; symbol: string; decimals: number; availableAtomic: string; reservedAtomic: string; pendingAtomic: string; frozenAtomic: string }>();
+  for (const b of balances) {
+    const cur = byAsset.get(b.assetId) ?? { assetId: b.assetId, symbol: b.symbol, decimals: b.decimals, availableAtomic: "0", reservedAtomic: "0", pendingAtomic: "0", frozenAtomic: "0" };
+    const add = (a: string, c: string) => (BigInt(a) + BigInt(c)).toString();
+    cur.availableAtomic = add(cur.availableAtomic, b.availableAtomic);
+    cur.reservedAtomic = add(cur.reservedAtomic, b.reservedAtomic);
+    cur.pendingAtomic = add(cur.pendingAtomic, b.pendingAtomic);
+    cur.frozenAtomic = add(cur.frozenAtomic, b.frozenAtomic);
+    byAsset.set(b.assetId, cur);
+  }
+  return [...byAsset.values()];
+}
+
 export async function treasury(principal: string) {
   const db = getDb();
   const rootRows = await db.select().from(roots).where(eq(roots.principal, principal)).orderBy(desc(roots.createdAt)).limit(50);
@@ -1628,6 +1642,8 @@ export async function treasury(principal: string) {
     activity: ss.slice(0, 40).map((x) => ({ id: x.id, rootId: x.rootId, at: x.createdAt.toISOString(), agent: x.leafLabel, payee: x.payee, who: nameOf.get(x.payee)?.label ?? null, purpose: x.purpose, amountMinor: x.amountMinor, status: x.status, reasons: x.reasons.map((y) => y.code), captureId: x.captureId, payoutBatchId: x.payoutBatchId, payoutStatus: x.payoutStatus, hasReceipt: Boolean(x.receipt) })),
     // Multi-asset journal balances for this owner's organization, when one is mapped. Read-only integration view.
     assetBalances: orgId ? await assetBalancesFor(orgId) : [],
+    // Asset-aware treasury summary: per-asset totals across owners (available/reserved/pending/frozen).
+    assetSummary: orgId ? summarizeAssetBalances(await assetBalancesFor(orgId)) : [],
   };
 }
 
