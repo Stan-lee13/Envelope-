@@ -280,16 +280,26 @@ export async function releaseAuthority(
   return db.transaction(async (tx) => {
     const payment = await lockPaymentRoot(tx, paymentId);
     if (!payment) return null;
-    const releasable: ConcordiumPaymentState[] = status === "EXPIRED"
+    const wasFinalized = payment?.status === "FINALIZED";
+  const releasable: ConcordiumPaymentState[] = status === "EXPIRED"
       ? ["RESERVED", "AWAITING_SIGNATURE"]
-      : ["RESERVED", "AWAITING_SIGNATURE", "VERIFYING", ...(opts.allowInDoubt ? ["SUBMITTED" as const, "IN_DOUBT" as const] : [])];
+      : ["RESERVED", "AWAITING_SIGNATURE", "VERIFYING", ...(opts.allowInDoubt ? ["SUBMITTED" as const, "IN_DOUBT" as const] : []), ...(status === "FAILED" && wasFinalized ? ["FINALIZED" as const] : [])];
     const [changed] = await tx.update(concordiumPayments).set({ status }).where(and(
       eq(concordiumPayments.id, paymentId),
       inArray(concordiumPayments.status, releasable),
     )).returning();
     if (!changed) return null;
     if (chainIds.length) {
-      await tx.update(blocks).set({ reservedMinor: sql`${blocks.reservedMinor} - ${amountMinor}` }).where(and(inArray(blocks.id, chainIds), eq(blocks.rootId, changed.rootId!)));
+      if (wasFinalized) {
+        await tx.update(blocks).set({ spentMinor: sql`${blocks.spentMinor} - ${amountMinor}` }).where(and(inArray(blocks.id, chainIds), eq(blocks.rootId, changed.rootId!)));
+      } else {
+        await tx.update(blocks).set({ reservedMinor: sql`${blocks.reservedMinor} - ${amountMinor}` }).where(and(inArray(blocks.id, chainIds), eq(blocks.rootId, changed.rootId!)));
+      }
+    }
+    // Automatic reversal: if the payment had a recorded settlement journal entry (i.e. it was finalized), post
+    // a reversal entry so the books do not stay unbalanced when the payment is released/refunded.
+    if (wasFinalized && changed.settlementEntryId && changed.orgId) {
+      await reverseJournalEntry({ orgId: changed.orgId, entryId: changed.settlementEntryId, ref: `concordium:${changed.id}:release-reversal`, reason: `Reversal of Concordium settlement on ${status}` }, tx);
     }
     return changed;
   });
