@@ -30,7 +30,7 @@ import { amount, declined, isRailError, rail, railCode, railMode, railRef, refId
 import { classifyPayoutItem, mayRetryAutomatically, payoutCameBack } from "../rails/types";
 import { attributePayoutItem } from "./payout-item";
 // Where money actually arrived, per provider and currency (docs/MULTI_RAIL_ACCOUNTING.md).
-import { ensureRailAccount, postCapture, postCaptureSettled, postPayout, postPayoutReturn, postRefund, railAccountIdentity, requireProviderLiquidity } from "../accounting";
+import { assetBalancesFor, ensureRailAccount, postCapture, postCaptureSettled, postPayout, postPayoutReturn, postRefund, railAccountIdentity, requireProviderLiquidity } from "../accounting";
 import { assertTreasuryPolicy } from "../accounting/policy";
 import { mirrorLegacyUsdLedgerEntry } from "../accounting/legacy-mirror";
 // Receipts are provider-neutral from v2 on; v1 verification is kept for ever (lib/gateway/receipts.ts).
@@ -1582,6 +1582,7 @@ export async function treasury(principal: string) {
   const blockById = new Map(bs.map((b) => [b.id, b]));
   const now = Date.now();
   const open = rootRows.filter((r) => r.status === "ACTIVE");
+  const orgId = await orgForPrincipal(principal);
   const numbers = [...new Set(ss.map((x) => x.payee).filter(E.isAccountPayee).map((x) => x.slice(5).toUpperCase()))];
   const named = numbers.length ? await db.select().from(accounts).where(inArray(accounts.account, numbers)) : [];
   const nameOf = new Map(named.map((a) => [`acct:${a.account.toLowerCase()}`, { label: a.label, key: a.agent, owner: a.ownerName }]));
@@ -1625,6 +1626,8 @@ export async function treasury(principal: string) {
     approvals: ss.filter((x) => x.status === "PROMISED" && (x.signed.request as E.PromiseRequest).releaseBy === principal).map((x) => ({ id: x.id, rootId: x.rootId, rootTitle: rootById.get(x.rootId)!.title, agent: x.leafLabel, payee: x.payee, who: nameOf.get(x.payee)?.label ?? null, purpose: x.purpose, memo: x.memo, agentNote: x.agentNote, amountMinor: x.amountMinor, expiresAt: x.promiseExpiresAt!.toISOString() })),
     payees: [...byPayee.values()].sort((a, b) => b.totalMinor - a.totalMinor),
     activity: ss.slice(0, 40).map((x) => ({ id: x.id, rootId: x.rootId, at: x.createdAt.toISOString(), agent: x.leafLabel, payee: x.payee, who: nameOf.get(x.payee)?.label ?? null, purpose: x.purpose, amountMinor: x.amountMinor, status: x.status, reasons: x.reasons.map((y) => y.code), captureId: x.captureId, payoutBatchId: x.payoutBatchId, payoutStatus: x.payoutStatus, hasReceipt: Boolean(x.receipt) })),
+    // Multi-asset journal balances for this owner's organization, when one is mapped. Read-only integration view.
+    assetBalances: orgId ? await assetBalancesFor(orgId) : [],
   };
 }
 
