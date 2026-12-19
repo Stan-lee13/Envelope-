@@ -40,7 +40,7 @@
  * No email is sent. The creator is given the one-time link and passes it on however they already talk to the
  * invitee, which is honest about what this milestone does and does not do (docs/MILESTONE_4_INVITATIONS.md).
  */
-import { and, asc, desc, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, sql } from "drizzle-orm";
 import { requireAuthenticatedUser } from "../auth/context";
 import { getDb, type DB } from "../db";
 import {
@@ -231,7 +231,7 @@ export async function organizationMembers(scope: TenantScope | null | undefined)
       eq(organizationInvitations.orgId, s.orgId),
       isNull(organizationInvitations.acceptedAt),
       isNull(organizationInvitations.revokedAt),
-      gt(organizationInvitations.expiresAt, new Date()),
+      sql`${organizationInvitations.expiresAt} > now()`,
     ))
     .orderBy(desc(organizationInvitations.createdAt));
   return {
@@ -397,7 +397,7 @@ export async function acceptOrganizationInvitation(a: { sessionToken: string | n
         eq(organizationInvitations.id, invitation.id),
         isNull(organizationInvitations.acceptedAt),
         isNull(organizationInvitations.revokedAt),
-        gt(organizationInvitations.expiresAt, now),
+        sql`${organizationInvitations.expiresAt} > now()`,
       ))
       .returning();
     if (claimed.length === 0) {

@@ -15,7 +15,7 @@
  * Holding balances for others is stored value. This runs against the PayPal sandbox only; a real
  * deployment needs a licensed partner to hold the funds. No model output is read in this file.
  */
-import { and, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { getDb } from "../db";
 import { accounts, cards, ledger, roots, spends, transfers, type Account, type Card, type Spend, type Transfer, type TransferReceipt } from "../db/schema";
 import { readInTenant, visibleTo, type TenantDb, type TenantScope } from "../db/tenant-context";
@@ -45,7 +45,7 @@ async function fundedRail(tx: Tx, agent: string, currency: string): Promise<stri
 /** What left an account in the last 24 hours through payments and card charges (withdrawals to the owner don't count; refused payouts are netted off). */
 async function spentToday(tx: Tx, agent: string): Promise<number> {
   const rows = await tx.select({ kind: ledger.kind, ref: ledger.ref, delta: ledger.deltaMinor }).from(ledger)
-    .where(and(eq(ledger.agent, agent), inArray(ledger.kind, ["transfer_out", "payout", "reversal"]), gt(ledger.createdAt, new Date(Date.now() - 86_400_000))));
+    .where(and(eq(ledger.agent, agent), inArray(ledger.kind, ["transfer_out", "payout", "reversal"]), sql`${ledger.createdAt} > now() - interval '1 day'`));
   // A reversal gives back only the payment it reverses. A refused withdrawal (which never counted) must not make room for more spending.
   const out = new Map<string, number>();
   for (const r of rows) if (r.kind !== "reversal") out.set(r.ref, (out.get(r.ref) ?? 0) - r.delta);
@@ -307,7 +307,7 @@ export async function issueCard(signed: E.SignedCard): Promise<Card> {
   if (!holder) throw new UserFacingError("A card draws on its holder's balance: the agent needs an account here first.", 422);
   if (!merchant) throw new UserFacingError(`No merchant has opened account ${number}. A card can only be locked to an account that exists.`, 422);
   if (merchant.agent === holder.agent) throw new UserFacingError("A card can't be locked to its own holder.", 422);
-  const live = await db.select({ n: sql<number>`count(*)::int` }).from(cards).where(and(eq(cards.holder, b.holder), isNull(cards.cancelledAt), gt(cards.notAfter, new Date())));
+  const live = await db.select({ n: sql<number>`count(*)::int` }).from(cards).where(and(eq(cards.holder, b.holder), isNull(cards.cancelledAt), sql`${cards.notAfter} > now()`));
   if ((live[0]?.n ?? 0) >= MAX_LIVE_CARDS) throw new UserFacingError("This account has too many live cards. Cancel one first.", 429);
   const h = (await E.sha256(E.canonical(signed))).slice(0, 14).toUpperCase();
   const [row] = await db.insert(cards).values({

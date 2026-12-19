@@ -15,7 +15,7 @@
  *
  * No model output is read anywhere in this file. `agentNote` is stored for the human, never used.
  */
-import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { getDb, type DB } from "../db";
 import { readInTenant, visibleTo, type TenantScope } from "../db/tenant-context";
 import { orgForPrincipal, orgForRoot } from "../identity/tenant";
@@ -261,7 +261,7 @@ async function lapse(tx: Tx, s: Spend, reason: E.Violation): Promise<Spend | nul
 }
 /** Under the root lock: release every promise whose time has run out. */
 async function sweep(tx: Tx, rootId: string): Promise<Spend[]> {
-  const due = await tx.select().from(spends).where(and(eq(spends.rootId, rootId), eq(spends.status, "PROMISED"), lt(spends.promiseExpiresAt, new Date())));
+  const due = await tx.select().from(spends).where(and(eq(spends.rootId, rootId), eq(spends.status, "PROMISED"), sql`${spends.promiseExpiresAt} < now()`));
   const out: Spend[] = [];
   for (const s of due) { const u = await lapse(tx, s, { code: "PROMISE_LAPSED", at: s.leafId, detail: "the promise ran out before it was paid" }); if (u) out.push(u); }
   return out;
@@ -272,7 +272,7 @@ const trailLapsed = async (root: Pick<Root, "principal" | "id">, lapsed: Spend[]
 /** Reads call this so budgets never show money held by a promise that has already run out. */
 export async function sweepExpired(rootId: string): Promise<void> {
   const db = getDb();
-  const due = await db.select({ id: spends.id }).from(spends).where(and(eq(spends.rootId, rootId), eq(spends.status, "PROMISED"), lt(spends.promiseExpiresAt, new Date()))).limit(1);
+  const due = await db.select({ id: spends.id }).from(spends).where(and(eq(spends.rootId, rootId), eq(spends.status, "PROMISED"), sql`${spends.promiseExpiresAt} < now()`)).limit(1);
   if (due.length === 0) return;
   const root = await db.query.roots.findFirst({ where: eq(roots.id, rootId) });
   if (!root) return;
@@ -474,7 +474,7 @@ export type SettlementLease = {
 async function claimSettlement(spendId: string): Promise<number | null> {
   const [row] = await getDb().update(spends)
     .set({ settlingAt: new Date(), settleGeneration: sql`${spends.settleGeneration} + 1` })
-    .where(and(eq(spends.id, spendId), or(isNull(spends.settlingAt), lt(spends.settlingAt, new Date(Date.now() - leaseMs())))))
+    .where(and(eq(spends.id, spendId), or(isNull(spends.settlingAt), sql`${spends.settlingAt} < now() - ${`${leaseMs()} milliseconds`}::interval`)))
     .returning({ generation: spends.settleGeneration });
   return row ? row.generation : null;
 }
