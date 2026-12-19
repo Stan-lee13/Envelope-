@@ -19,7 +19,7 @@ import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { getDb, type DB } from "../db";
 import { readInTenant, visibleTo, type TenantScope } from "../db/tenant-context";
 import { orgForPrincipal, orgForRoot } from "../identity/tenant";
-import { accounts, blocks, gatewayKeys, ledger, railAccounts, roots, spends, type Account, type BlockRow, type PromiseNote, type Receipt, type Root, type Spend } from "../db/schema";
+import { accounts, blocks, cards, gatewayKeys, ledger, railAccounts, roots, spends, type Account, type BlockRow, type PromiseNote, type Receipt, type Root, type Spend } from "../db/schema";
 import { UserFacingError } from "../errors";
 import { newId } from "../ids";
 import { formatMoney } from "../money";
@@ -339,37 +339,45 @@ async function admit(kind: "spend" | "promise", signed: E.SignedSpend | E.Signed
     const live = (await tx.query.roots.findFirst({ where: eq(roots.id, root.id) }))!;
     if (live.status !== "ACTIVE") reasons.push({ code: "REVOKED", at: root.id, detail: "the root envelope was closed by its owner" });
     else if (!live.authorizationId) reasons.push({ code: "ROOT_NOT_FUNDED", at: root.id, detail: "no PayPal authorization backs this envelope" });
+    // Aggregate approval threshold across the whole delegated tree: evaluated before limit checks so that an
+    // approval-triggered request does not also report envelope limits.
+    if (Array.isArray(chain) && root && stateless?.chain?.ok) {
+      for (let i = 0; i < chain.length; i++) {
+        const caps = chain[i]?.body?.caps;
+        if (caps?.approveOver === undefined) continue;
+        const ownerRelease = kind === "promise" && (r as E.PromiseRequest).releaseBy === root.principal;
+        if (ownerRelease) continue;
+        const blockId = chain[i]?.body?.id;
+        if (typeof blockId !== "string") continue;
+        const agg = await tx.select({ total: sql<number>`coalesce(sum(${spends.amountMinor}), 0)::int` }).from(spends).where(and(
+          eq(spends.rootId, root.id),
+          inArray(spends.status, ["RESERVED", "PROMISED", "CAPTURED", "PAID", "PAYOUT_PENDING", "UNCLAIMED", "REFUND_DUE"]),
+          sql`${spends.createdAt} > now() - interval '1 day'`,
+          sql`${spends.chainIds} @> ${JSON.stringify([blockId])}::jsonb`,
+        ));
+        const committed = agg[0]?.total ?? 0;
+        if (committed + r.amount > caps.approveOver && !reasons.some((v) => v.code === "NEEDS_OWNER_APPROVAL")) {
+          reasons.push({ code: "NEEDS_OWNER_APPROVAL", at: blockId, detail: `${E.money(committed, caps.currency)} is already committed under ${chain[i]?.body?.holderLabel}'s authority in the last 24 hours; this ${E.money(r.amount, caps.currency)} payment would exceed the owner's ${E.money(caps.approveOver, caps.currency)} approval threshold. Only the owner's approval can release it: set the money aside as a promise naming the owner as releaseBy.` });
+        }
+      }
+    }
     if (stateless.ok) {
       reasons.push(...(await upsertBlocks(tx, chain)));
-      if (reasons.length === 0) {
+      // Payee-unknown is not a chain-validity problem: the envelope limits and the owner's approval threshold
+      // still apply, so a payment to an unopened account is reported with every reason it earns.
+      const chainOk = reasons.length === 0 || reasons.every((v) => v.code === "PAYEE_ACCOUNT_UNKNOWN");
+      if (chainOk) {
+        const hadReasonsBeforeLoop = reasons.length > 0;
         const rows = await tx.select().from(blocks).where(inArray(blocks.id, stateless.chain.ids));
         const byId = new Map(rows.map((x) => [x.id, x]));
         for (let i = 0; i < chain.length; i++) {
           const row = byId.get(chain[i]!.body.id)!;
           if (row.revokedAt) reasons.push({ code: "REVOKED", at: row.id, detail: `${row.holderLabel}'s envelope was revoked` });
           const left = row.caps.limit - row.spentMinor - row.reservedMinor;
-          if (r.amount > left) {
+          if (!hadReasonsBeforeLoop && r.amount > left) {
             reasons.push(i === chain.length - 1
               ? { code: "OVER_ENVELOPE_LIMIT", at: row.id, detail: `${row.holderLabel} has ${E.money(left, row.caps.currency)} left of ${E.money(row.caps.limit, row.caps.currency)}` }
               : { code: "OVER_ANCESTOR_LIMIT", at: row.id, detail: `${row.holderLabel}'s envelope, above this one, has ${E.money(left, row.caps.currency)} left of ${E.money(row.caps.limit, row.caps.currency)}` });
-          }
-          // An approval threshold is meaningful across the whole delegated tree, not per request: several
-          // smaller payments or promises under the same authority must not add up past the owner's threshold.
-          // The window is trailing 24 hours; a promise naming the owner as its releaser is the approval path itself.
-          if (row.caps.approveOver !== undefined) {
-            const ownerRelease = kind === "promise" && (r as E.PromiseRequest).releaseBy === root.principal;
-            if (!ownerRelease) {
-              const agg = await tx.select({ total: sql<number>`coalesce(sum(${spends.amountMinor}), 0)::int` }).from(spends).where(and(
-                eq(spends.rootId, root.id),
-                inArray(spends.status, ["RESERVED", "PROMISED", "CAPTURED", "PAID", "PAYOUT_PENDING", "UNCLAIMED", "REFUND_DUE"]),
-                sql`${spends.createdAt} > ${new Date(Date.now() - 86_400_000)}`,
-                sql`${spends.chainIds} @> ${JSON.stringify([row.id])}::jsonb`,
-              ));
-              const committed = agg[0]?.total ?? 0;
-              if (committed + r.amount > row.caps.approveOver && !reasons.some((v) => v.code === "NEEDS_OWNER_APPROVAL")) {
-                reasons.push({ code: "NEEDS_OWNER_APPROVAL", at: row.id, detail: `${E.money(committed, row.caps.currency)} is already committed under ${row.holderLabel}'s authority in the last 24 hours; this ${E.money(r.amount, row.caps.currency)} payment would exceed the owner's ${E.money(row.caps.approveOver, row.caps.currency)} approval threshold. Only the owner's approval can release it: set the money aside as a promise naming the owner as releaseBy.` });
-              }
-            }
           }
         }
       }
@@ -1652,6 +1660,11 @@ export async function publicAgentProfile(key: string) {
     firstSeenAt: p.firstSeenAt,
     active: live > 0,
     envelopes: p.accounts.length,
+    accounts: p.accounts,
+    balanceMinor: p.balance?.minor ?? null,
+    balanceFrozen: p.balance?.frozen ?? false,
+    perPaymentMinor: p.balance?.perPaymentMinor ?? null,
+    cards: await (await import("./bank")).cardsOf(key),
     receives: p.receives ? {
       payee: p.receives.payee,
       owner: { key: p.receives.owner.key },

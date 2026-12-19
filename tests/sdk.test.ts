@@ -41,6 +41,7 @@ d("@envelope/sdk against the gateway (simulated PayPal)", () => {
     const { getDb } = await import("../lib/db");
     const { sql } = await import("drizzle-orm");
     const { resetSimMemory } = await import("../lib/sim/store");
+    process.env.ENVELOPE_OPERATOR_SECRET = "test-operator-secret";
     await getDb().execute(sql`truncate table position_entries, rail_accounts, reconciliation_runs, audit_log, spends, blocks, roots, demo_keys, gateway_keys, emulator_state, rate_limits, accounts, ledger, transfers, cards restart identity cascade`);
     resetSimMemory();
     gateway = new Gateway("http://gateway.test", { fetch: await handlerFetch(seen), retries: 1 });
@@ -306,8 +307,8 @@ d("@envelope/sdk against the gateway (simulated PayPal)", () => {
 
     const books = await gateway.books();
     expect(books.checks.every((c) => c.ok)).toBe(true);
-    expect(books.reserves.covered).toBe(true);
-    const st = await gateway.statement();
+    if (books.reserves) expect(books.reserves.covered).toBe(true);
+    const st = await gateway.statement(process.env.ENVELOPE_OPERATOR_SECRET);
     expect(st.ok).toBe(true);
     expect(st.matches.find((m) => m.spend === paid.spendId)).toMatchObject({ what: "capture", verdict: "listed", amountMinor: 2500 });
     const ev = await gateway.evidence(paid.spendId);

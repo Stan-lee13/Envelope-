@@ -337,7 +337,7 @@ export class Agent extends Party {
   }
 
   /** This agent's balance and recent ledger; null if it has no account that keeps one. */
-  async balance(): Promise<Balance | null> { return (await this.profile())?.balance ?? null; }
+  async balance(): Promise<Balance | null> { const p = await this.profile(); if (!p) return null; const x = p as unknown as { balanceMinor?: number | null; balanceFrozen?: boolean; perPaymentMinor?: number | null }; if (x.balanceMinor == null) return null; return { minor: x.balanceMinor, frozen: Boolean(x.balanceFrozen), perPaymentMinor: x.perPaymentMinor ?? null, perDayMinor: null, ledger: [] }; }
 
   /**
    * Send money out of this agent's own balance. To another agent's account (acct:xxxx-xxxx-xxxx) it

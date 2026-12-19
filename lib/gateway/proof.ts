@@ -419,6 +419,9 @@ export async function proof(rootId: string, onlySpend?: string, opts: { scope?: 
           .map(([k, v]) => [k, maskText(v)] as [string, string]),
         // A refusal reason or an internal record label can name private counterparties; keep only accepted signed evidence.
         ...(n.kind === "refused" ? { checks: [] } : {}),
+        // The public projection keeps the fact that a request was signed, but not the signed request body: it can carry free-text memos and payee details.
+        ...(publicView ? { checks: n.checks.map((c) => c.kind === "request" ? ({ kind: "request", label: "Signed by the agent that holds the envelope; the request body is withheld from the public view", version: c.version, at: c.at } as typeof c) : c) } : {}),
+        ...(publicView && n.kind === "receipt" ? { checks: [] } : {}),
       }));
     const kept = new Set(outNodes.map((n) => n.id));
     outEdges = edges.filter((e) => kept.has(e.from) && kept.has(e.to));

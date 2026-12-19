@@ -228,10 +228,9 @@ switch (cmd) {
   case "balance": {
     const pk = await publicKeyOf(need("as"));
     const p = await gateway.agent(pk).catch((e) => { if (e instanceof EnvelopeError && e.kind === "gateway") return null; console.error(e instanceof EnvelopeError ? e.message : String(e)); process.exit(1); });
-    if (!p?.balance) { console.error(`${args.as} has no account that keeps a balance.`); process.exit(1); }
-    const b = p.balance;
-    console.log(`${args.as}: ${usd(b.minor)}${b.frozen ? " · FROZEN by its owner" : ""}${b.perPaymentMinor ? ` · may pay at most ${usd(b.perPaymentMinor)} at once` : ""}`);
-    for (const l of b.ledger) console.log(`  ${l.at.slice(0, 19)}Z  ${(l.deltaMinor < 0 ? "-" : "+") + usd(Math.abs(l.deltaMinor))}`.padEnd(36) + `${l.kind} ${l.counterparty ?? ""}  → ${usd(l.balanceAfterMinor)}`);
+    const x = p as { balanceMinor?: number | null; balanceFrozen?: boolean; perPaymentMinor?: number | null };
+    if (x.balanceMinor == null) { console.error(`${args.as} has no account that keeps a balance.`); process.exit(1); }
+    console.log(`${args.as}: ${usd(x.balanceMinor)}${x.balanceFrozen ? " · FROZEN by its owner" : ""}${x.perPaymentMinor ? ` · may pay at most ${usd(x.perPaymentMinor)} at once` : ""}`);
     break;
   }
   case "books": {
@@ -364,8 +363,7 @@ switch (cmd) {
     const pk = /^[A-Za-z0-9_-]{43}$/.test(who) ? who : await publicKeyOf(who);
     const p = await gateway.agent(pk).catch((e) => { console.error(e instanceof EnvelopeError ? said(e) : String(e)); process.exit(1); });
     console.log(`${p.label} · account ${p.account} · first seen ${p.firstSeenAt}`);
-    console.log(`  Record: ${p.record.payments} payment(s), ${usd(p.record.paidMinor)} paid, ${p.record.refused} refused, ${usd(p.record.availableMinor)} available now`);
-    if (p.receives) console.log(`  Can be paid as ${p.receives.payee} (answers for it: ${p.receives.owner.label}; settles to ${p.receives.settlesTo}). Earned ${usd(p.record.receivedMinor)} in ${p.record.received} payment(s).`);
+    if (p.receives) console.log(`  Can be paid as ${p.receives.payee} (answers for it: ${p.receives.owner.label}; settles to ${p.receives.settlesTo}).`);
     for (const a of p.accounts) console.log(`  ${a.state} · "${a.rootTitle}" · ${usd(a.availableMinor)} available of ${usd(a.caps.limit)} · behind it: ${a.sponsors.map((x) => x.label).join(" → ")}`);
     console.log(`  ${GATEWAY}/a/${pk}`);
     break;

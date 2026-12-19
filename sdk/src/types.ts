@@ -183,6 +183,10 @@ export type AgentProfile = {
   accounts: Holding[];
   receives: { payee: string; owner: { label: string; key: string }; settlesTo: string; openedAt: string; holds: boolean } | null;
   balance: Balance | null;
+  balanceMinor?: number | null;
+  balanceFrozen?: boolean;
+  perPaymentMinor?: number | null;
+  cards?: Card[];
   record: {
     payments: number; paidMinor: number; refused: number; refusedCodes: string[]; revoked: number; availableMinor: number;
     promisesKept: number; promisesLapsed: number; received: number; receivedMinor: number; setAsideForItMinor: number;

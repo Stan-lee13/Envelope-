@@ -18,7 +18,12 @@ export async function handlerFetch(seen: Seen[] = []) {
     seen.push({ method, path: url.pathname, body: raw });
     const m = match(method, url.pathname);
     if (!m) return new Response(JSON.stringify({ error: "No such endpoint." }), { status: 404, headers: { "content-type": "application/json" } });
-    const out = await run(m.handler, { params: m.params, body: raw ? JSON.parse(raw) : undefined });
+    let hdrs: Record<string, string> = {};
+    const h = init?.headers;
+    if (h instanceof Headers) h.forEach((v, k) => { hdrs[k.toLowerCase()] = v; });
+    else if (Array.isArray(h)) for (const [k, v] of h) hdrs[k.toLowerCase()] = String(v);
+    else if (h) for (const [k, v] of Object.entries(h)) hdrs[k.toLowerCase()] = String(v);
+    const out = await run(m.handler, { params: m.params, body: raw ? JSON.parse(raw) : undefined, headers: hdrs });
     return new Response(JSON.stringify(out.body), { status: out.status, headers: { "content-type": "application/json" } });
   };
 }
@@ -40,7 +45,9 @@ export async function startHttpGateway(): Promise<{ url: string; seen: Seen[]; c
         if (!m) return send(404, { error: "No such endpoint." });
         let body: unknown = undefined;
         if (raw) { try { body = JSON.parse(raw); } catch { return send(400, { error: "Send JSON." }); } }
-        const out = await run(m.handler, { params: m.params, body });
+        const hdrs2: Record<string, string> = {};
+        for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") hdrs2[k.toLowerCase()] = v;
+        const out = await run(m.handler, { params: m.params, body, headers: hdrs2 });
         send(out.status, out.body);
       })();
     });

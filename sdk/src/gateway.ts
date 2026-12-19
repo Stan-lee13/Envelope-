@@ -42,7 +42,7 @@ export class Gateway {
    * One call. The body is serialized once and the same bytes are resent on a retry, so a signed
    * request that did arrive the first time is recognised and never carried out twice.
    */
-  async request(method: "GET" | "POST", path: string, body?: unknown): Promise<{ status: number; json: Record<string, unknown> }> {
+  async request(method: "GET" | "POST", path: string, body?: unknown, headers?: Record<string, string>): Promise<{ status: number; json: Record<string, unknown> }> {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     let last: EnvelopeError | null = null;
     for (let attempt = 0; attempt <= this.retries; attempt++) {
@@ -50,7 +50,8 @@ export class Gateway {
       const ctl = new AbortController();
       const timer = setTimeout(() => ctl.abort(), this.timeoutMs);
       try {
-        const res = await this.fetchImpl(`${this.url}${path}`, { method, headers: payload === undefined ? { accept: "application/json" } : { "content-type": "application/json", accept: "application/json" }, body: payload, signal: ctl.signal });
+        const baseHeaders = payload === undefined ? { accept: "application/json" } : { "content-type": "application/json", accept: "application/json" };
+        const res = await this.fetchImpl(`${this.url}${path}`, { method, headers: { ...baseHeaders, ...(headers ?? {}) }, body: payload, signal: ctl.signal });
         const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
         if (res.status === 429 || res.status === 503) { last = new EnvelopeError(typeof json.error === "string" ? json.error : `The gateway answered ${res.status}.`, { kind: "gateway", status: res.status, body: json }); continue; }
         return { status: res.status, json };
@@ -62,8 +63,8 @@ export class Gateway {
   }
 
   /** A read, or a write that has no verdict of its own: anything but 2xx is an error. */
-  private async ok<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
-    const r = await this.request(method, path, body);
+  private async ok<T>(method: "GET" | "POST", path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
+    const r = await this.request(method, path, body, headers);
     if (r.status < 200 || r.status >= 300) throw new EnvelopeError(typeof r.json.error === "string" ? r.json.error : `The gateway answered ${r.status}.`, { kind: "gateway", status: r.status, body: r.json });
     return r.json as T;
   }
@@ -106,7 +107,7 @@ export class Gateway {
   /** Every call the gateway made to PayPal for one envelope: what was asked, PayPal's ids and what PayPal answered. */
   paypalTrail(rootId: string): Promise<PayPalTrail> { return this.ok("GET", `/api/envelopes/${encodeURIComponent(rootId)}/paypal`); }
   /** The gateway's captures and payouts against PayPal's own statement of its account. */
-  statement(): Promise<StatementCheck> { return this.ok("GET", "/api/bank/statement"); }
+  statement(secret?: string): Promise<StatementCheck> { return this.ok("GET", "/api/bank/statement", undefined, secret ? { Authorization: `Bearer ${secret}` } : undefined); }
   /** What the gateway would send PayPal if the payer disputed this payment. */
   evidence(spendId: string): Promise<Evidence> { return this.ok("GET", `/api/spends/${encodeURIComponent(spendId)}/evidence`); }
   /** Every balance, whether the books add up, and whether PayPal's reported balance covers what agents are owed. */
