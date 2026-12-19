@@ -25,9 +25,14 @@
 import { and, asc, eq, sql } from "drizzle-orm";
 import { getDb } from "../db";
 import {
-  assetBalances, conversionEvents, conversionQuotes, conversionReviews, conversions,
+  accounts, assetBalances, conversionEvents, conversionQuotes, conversionReviews, conversions,
   type BalanceOwnerKind, type ConversionQuoteRow, type ConversionReviewRow, type ConversionRow,
 } from "../db/schema";
+import { orgForPrincipal } from "../identity/tenant";
+import {
+  verifyConversionAuthorityChain, verifyConversionIntent,
+  type ConversionAuthorityBlock, type ConversionAuthorityCaps, type SignedConversionIntent,
+} from "./authority";
 import { UserFacingError } from "../errors";
 import { newId } from "../ids";
 import { formatAmount, parseAtomic, requireAssetById } from "../assets";
@@ -62,6 +67,9 @@ function assertOwner(kind: unknown, id: unknown): asserts kind is BalanceOwnerKi
 const nowOf = (deps?: Deps) => (deps?.now ?? (() => new Date()))();
 const lockConversion = (tx: Tx, orgId: string, id: string) =>
   tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`conversion|${orgId}|${id}`}, 0))`);
+/** Serializes aggregate-budget checks for one signed conversion authority tree. */
+const lockConversionAuthority = (tx: Tx, orgId: string, rootId: string) =>
+  tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`conversion-authority|${orgId}|${rootId}`}, 0))`);
 
 function unsigned(value: string | bigint, what: string): bigint {
   try {
@@ -212,6 +220,16 @@ export type AuthorizeConversionInput = {
   expectedQuoteFingerprint?: string;
   bounds?: { maxFromAtomic?: string; maxFeeAtomic?: string; minToAtomic?: string; maxSlippageBps?: number };
   scope?: { allowedFromAssets?: string[]; allowedToAssets?: string[] };
+  /** Signed asset-aware conversion authority. When present, the owner is forced to the agent leaf holder. */
+  authority?: { chain: ConversionAuthorityBlock[]; intent: SignedConversionIntent };
+};
+
+type VerifiedGrant = {
+  chain: ConversionAuthorityBlock[];
+  rootId: string;
+  leafKey: string;
+  caps: ConversionAuthorityCaps;
+  intent: SignedConversionIntent;
 };
 
 export async function authorizeConversion(input: AuthorizeConversionInput, deps?: Deps): Promise<ConversionRow> {
@@ -222,12 +240,37 @@ export async function authorizeConversion(input: AuthorizeConversionInput, deps?
   if (!count) throw new ConversionError("QUOTE_NOT_FOUND", `No conversion exists for quote ${input.quoteId}.`, 404);
   const now = nowOf(deps);
 
+  // Re-verify the signed authority here, whatever the caller did before. The verified chain is the only source
+  // of the owner, caps and budget blocks; caller-supplied copies are never trusted.
+  let grant: VerifiedGrant | null = null;
+  if (input.authority) {
+    const chainCheck = await verifyConversionAuthorityChain(input.authority.chain, now);
+    const intentCheck = await verifyConversionIntent(chainCheck, input.authority.intent, now);
+    if (!chainCheck.ok || !intentCheck.ok || !intentCheck.request || !chainCheck.caps) {
+      const v = intentCheck.violations[0] ?? chainCheck.violations[0];
+      throw new ConversionError(v?.code ?? "AUTHORITY_INVALID", v?.detail ?? "The conversion authority is not valid.", 403);
+    }
+    if (input.owner.ownerKind !== "agent" || input.owner.ownerId !== chainCheck.leafHolder) {
+      throw new ConversionError("AUTHORITY_HOLDER_MISMATCH", "The conversion owner must be the agent that holds the leaf authority block.", 403);
+    }
+    if (input.ref !== intentCheck.request.reference) {
+      throw new ConversionError("REF_MISMATCH", "The conversion reference must equal the reference signed in the conversion intent.", 422);
+    }
+    grant = { chain: input.authority.chain, rootId: chainCheck.rootId, leafKey: chainCheck.leafHolder, caps: chainCheck.caps, intent: input.authority.intent };
+  }
+
   const outcome = await getDb().transaction(async (tx): Promise<{ expired: true } | { expired: false; row: ConversionRow }> => {
     await lockConversion(tx, input.orgId, count.id);
+    if (grant) await lockConversionAuthority(tx, input.orgId, grant.rootId);
     const row = await readConversionRow(tx, input.orgId, count.id);
     assertRowProviderAllowedInProduction(row.provider, deps?.provider);
     if (row.state !== "QUOTED") {
-      if (row.state === "AUTHORIZED" && row.ref === input.ref) return { expired: false, row }; // idempotent re-authorization
+      if (row.state === "AUTHORIZED" && row.ref === input.ref) {
+        if (grant && (row.authorityRootId !== grant.rootId || row.authorityLeafKey !== grant.leafKey)) {
+          throw new ConversionError("AUTHORITY_MISMATCH", "This conversion was authorized under a different conversion authority.", 409);
+        }
+        return { expired: false, row }; // idempotent re-authorization
+      }
       throw new ConversionError("INVALID_STATE", `Conversion ${row.id} is ${row.state}; only a QUOTED conversion can be authorized.`, 409);
     }
     if (now.getTime() >= row.expiresAt.getTime()) {
@@ -252,6 +295,40 @@ export async function authorizeConversion(input: AuthorizeConversionInput, deps?
     const fee = BigInt(String(row.feeAtomic));
     const toAmount = BigInt(String(row.toAmountAtomic));
     const quoteMinTo = BigInt(String(row.minToAtomic));
+
+    if (grant) {
+      const req = grant.intent.request;
+      if (row.provider !== req.provider || row.fromAssetId !== req.fromAssetId || row.toAssetId !== req.toAssetId) {
+        throw new ConversionError("AUTHORITY_MISMATCH", "The quote pair or provider differs from the signed conversion intent.", 403);
+      }
+      if (!grant.caps.providers.includes(row.provider)) throw new ConversionError("PROVIDER_NOT_ALLOWED", `Provider ${row.provider} is not allowed by the conversion authority.`, 403);
+      if (row.fromAssetId !== grant.caps.fromAssetId || !grant.caps.toAssets.includes(row.toAssetId)) {
+        throw new ConversionError("ASSET_NOT_ALLOWED", "The conversion pair is not allowed by the conversion authority.", 403);
+      }
+      if (fromAmount.toString() !== req.fromAmountAtomic) throw new ConversionError("AUTHORITY_MISMATCH", "The quoted source amount differs from the signed conversion intent.", 403);
+      if (fromAmount > BigInt(grant.caps.perConversionMaxAtomic)) throw new ConversionError("EXCEEDS_MAX_AMOUNT", `Source amount ${fromAmount} is above the authority's per-conversion ceiling ${grant.caps.perConversionMaxAtomic}.`, 422);
+      if (fee > BigInt(req.maxFeeAtomic)) throw new ConversionError("EXCEEDS_MAX_FEE", `Quoted fee ${fee} is above the maximum fee ${req.maxFeeAtomic} signed in the conversion intent.`, 422);
+      if (row.slippageBps > req.maxSlippageBps) throw new ConversionError("EXCEEDS_SLIPPAGE_TOLERANCE", `Quoted slippage ${row.slippageBps} bps is above the maximum ${req.maxSlippageBps} bps signed in the conversion intent.`, 422);
+
+      // Aggregate budget: spending counts against every ancestor block that carried authority for this conversion.
+      const committed = await tx.select({
+        fromAssetId: conversions.fromAssetId, fromAmountAtomic: conversions.fromAmountAtomic, state: conversions.state,
+        releaseEntryId: conversions.releaseEntryId, authorityBlockIds: conversions.authorityBlockIds,
+      }).from(conversions).where(and(eq(conversions.orgId, input.orgId), eq(conversions.authorityRootId, grant.rootId)));
+      for (const block of grant.chain) {
+        let used = 0n;
+        for (const c of committed) {
+          if (c.state === "REJECTED" || c.state === "EXPIRED" || c.releaseEntryId !== null) continue;
+          if (c.fromAssetId !== grant.caps.fromAssetId) continue;
+          if (!Array.isArray(c.authorityBlockIds) || !c.authorityBlockIds.includes(block.id)) continue;
+          used += BigInt(String(c.fromAmountAtomic));
+        }
+        if (used + fromAmount > BigInt(block.caps.totalBudgetAtomic)) {
+          throw new ConversionError("AUTHORITY_BUDGET_EXCEEDED", `The conversion would exceed the aggregate budget of authority block ${block.id}.`, 409);
+        }
+      }
+    }
+
     const b = input.bounds ?? {};
     let maxFrom: bigint | null = null, maxFee: bigint | null = null, authMinTo: bigint | null = null, maxSlippage: number | null = null;
     if (b.maxFromAtomic !== undefined) {
@@ -289,7 +366,7 @@ export async function authorizeConversion(input: AuthorizeConversionInput, deps?
 
     const refTaken = await tx.query.conversions.findFirst({ where: and(eq(conversions.orgId, input.orgId), eq(conversions.ref, input.ref)) });
     if (refTaken && refTaken.id !== row.id) throw new ConversionError("REF_ALREADY_USED", `Conversion reference ${JSON.stringify(input.ref)} is already used.`, 409);
-    const authorizedBy = (input.authorizedBy ?? input.owner.ownerId).trim();
+    const authorizedBy = (grant ? `agent:${grant.leafKey}` : (input.authorizedBy ?? input.owner.ownerId)).trim();
     if (!authorizedBy) throw new ConversionError("AUTHORIZER_REQUIRED", "Name who authorized the conversion.", 422);
 
     const [updated] = await tx.update(conversions).set({
@@ -299,18 +376,76 @@ export async function authorizeConversion(input: AuthorizeConversionInput, deps?
       authMaxFeeAtomic: maxFee === null ? null : maxFee.toString(),
       authMinToAtomic: authMinTo.toString(),
       authMaxSlippageBps: maxSlippage,
+      ...(grant ? {
+        authorityRootId: grant.rootId,
+        authorityBlockIds: grant.chain.map((block) => block.id),
+        authorityLeafKey: grant.leafKey,
+        authorityChain: grant.chain as unknown as Record<string, unknown>[],
+      } : {}),
       updatedAt: now,
     }).where(eq(conversions.id, row.id)).returning();
     if (!updated) throw new Error("Conversion authorization update returned no row.");
     await appendEvent(tx, {
       orgId: input.orgId, conversionId: row.id, eventKey: `authorized:${input.ref}`, kind: "state",
-      payload: { state: "AUTHORIZED", ownerKind: input.owner.ownerKind, ownerId: input.owner.ownerId, authorizedBy, authMinToAtomic: authMinTo.toString() },
+      payload: {
+        state: "AUTHORIZED", ownerKind: input.owner.ownerKind, ownerId: input.owner.ownerId, authorizedBy, authMinToAtomic: authMinTo.toString(),
+        ...(grant ? { authorityRootId: grant.rootId, authorityLeafKey: grant.leafKey, authorityLeafBlockId: grant.chain[grant.chain.length - 1]?.id } : {}),
+      },
       note: "Conversion authorized.",
     });
     return { expired: false, row: updated };
   });
   if (outcome.expired) throw new ConversionError("QUOTE_EXPIRED", "The quote expired before authorization.", 409);
   return outcome.row;
+}
+
+// ---------------------------------------------------------------------------
+// Autonomous agent conversion under a signed asset-aware authority
+// ---------------------------------------------------------------------------
+
+export type AgentConversionInput = {
+  authority: { chain: ConversionAuthorityBlock[]; intent: SignedConversionIntent };
+};
+
+/**
+ * One signed agent request: verify the authority chain and intent, resolve the organization from the root
+ * issuer's principal mapping and the agent account from the leaf holder, request a fresh quote from an allowed
+ * provider, then authorize, reserve and execute. The organization is never taken from the request body.
+ * The aggregate budget, exact amount, fee ceiling, slippage ceiling, provider and asset scope are enforced in
+ * `authorizeConversion` under the authority lock. Production still refuses non-live providers in `requestQuote`.
+ */
+export async function executeAgentConversion(input: AgentConversionInput, deps?: Deps): Promise<ConversionRow> {
+  const now = nowOf(deps);
+  const chainCheck = await verifyConversionAuthorityChain(input?.authority?.chain, now);
+  const intentCheck = await verifyConversionIntent(chainCheck, input?.authority?.intent, now);
+  if (!chainCheck.ok || !intentCheck.ok || !intentCheck.request || !chainCheck.caps) {
+    const v = intentCheck.violations[0] ?? chainCheck.violations[0];
+    throw new ConversionError(v?.code ?? "AUTHORITY_INVALID", v?.detail ?? "The conversion authority is not valid.", 403);
+  }
+  const req = intentCheck.request;
+  const orgId = await orgForPrincipal(chainCheck.principal);
+  if (!orgId) throw new ConversionError("ORG_NOT_ATTRIBUTED", "The authority's root issuer is not mapped to an active organization.", 403);
+  const agent = await getDb().query.accounts.findFirst({ where: and(eq(accounts.agent, chainCheck.leafHolder), eq(accounts.orgId, orgId)) });
+  if (!agent) throw new ConversionError("AGENT_ACCOUNT_NOT_FOUND", "The leaf holder has no agent account in the authority's organization.", 403);
+  if (agent.frozenAt) throw new ConversionError("ACCOUNT_FROZEN", "The agent account is frozen.", 403);
+
+  const quoted = await requestQuote({
+    orgId, providerId: req.provider, fromAssetId: req.fromAssetId, toAssetId: req.toAssetId, fromAmountAtomic: req.fromAmountAtomic,
+  }, deps);
+  const authorized = await authorizeConversion({
+    orgId, quoteId: quoted.quote.id, ref: req.reference,
+    owner: { ownerKind: "agent", ownerId: chainCheck.leafHolder }, authorizedBy: `agent:${chainCheck.leafHolder}`,
+    expectedQuoteFingerprint: quoted.quote.fingerprint,
+    bounds: {
+      maxFromAtomic: req.fromAmountAtomic, maxFeeAtomic: req.maxFeeAtomic,
+      ...(req.minToAtomic !== "0" ? { minToAtomic: req.minToAtomic } : {}),
+      maxSlippageBps: req.maxSlippageBps,
+    },
+    scope: { allowedFromAssets: [chainCheck.caps.fromAssetId], allowedToAssets: [...chainCheck.caps.toAssets] },
+    authority: input.authority,
+  }, deps);
+  await reserveConversion({ orgId, conversionId: authorized.id }, deps);
+  return executeConversion({ orgId, conversionId: authorized.id }, deps);
 }
 
 // ---------------------------------------------------------------------------

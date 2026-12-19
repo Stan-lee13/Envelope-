@@ -7,6 +7,12 @@ export {
   type ProviderReadResult,
 } from "./types";
 export { expectedToAtomic, quoteFingerprint, validateProviderQuote, type ValidatedQuote } from "./validation";
+export {
+  CONVERSION_AUTHORITY_VERSION, CONVERSION_INTENT_VERSION, conversionAttenuationViolations, conversionCapsViolations,
+  signConversionAuthorityBlock, signConversionIntent, verifyConversionAuthorityChain, verifyConversionIntent,
+  type AuthorityViolation, type ConversionAuthorityBlock, type ConversionAuthorityBlockBody, type ConversionAuthorityCaps,
+  type ConversionAuthorityCheck, type ConversionIntentBody, type ConversionIntentCheck, type SignedConversionAuthority, type SignedConversionIntent,
+} from "./authority";
 export { MOCK_PROVIDER_ID, MockConversionProvider, type MockConversionProviderOptions, type MockConversionScenario } from "./mock-provider";
 export { describeConversionProviders, forgetConversionProviders, getConversionProvider, listConversionProviders, registerConversionProvider } from "./registry";
 export {
@@ -17,6 +23,6 @@ export {
 } from "./flutterwave-provider";
 export {
   authorizeConversion, conversionById, conversionByRef, conversionEventsFor, conversionReviewById, conversionReviewsFor, conversionsFor,
-  decideConversionReview, executeConversion, proposeConversionReview, quoteById, readConversion, requestQuote, reserveConversion, verifyConversionReceipt,
-  type AuthorizeConversionInput, type ConversionQuoteResult, type DecideReviewInput, type ProposeReviewInput, type RequestQuoteInput, type ReserveConversionResult, type ReviewDecision,
+  decideConversionReview, executeAgentConversion, executeConversion, proposeConversionReview, quoteById, readConversion, requestQuote, reserveConversion, verifyConversionReceipt,
+  type AgentConversionInput, type AuthorizeConversionInput, type ConversionQuoteResult, type DecideReviewInput, type ProposeReviewInput, type RequestQuoteInput, type ReserveConversionResult, type ReviewDecision,
 } from "./service";

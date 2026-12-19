@@ -1055,6 +1055,11 @@ export const conversions = pgTable("conversions", {
   ref: text("ref"),
   authorizedBy: text("authorized_by"),
   authorizedAt: ts("authorized_at"),
+  /** Present when the conversion was authorized by a signed asset-aware conversion authority. */
+  authorityRootId: text("authority_root_id"),
+  authorityBlockIds: jsonb("authority_block_ids").$type<string[]>(),
+  authorityLeafKey: text("authority_leaf_key"),
+  authorityChain: jsonb("authority_chain").$type<Record<string, unknown>[]>(),
   authMaxFromAtomic: numeric("auth_max_from_atomic", { precision: 78, scale: 0 }),
   authMaxFeeAtomic: numeric("auth_max_fee_atomic", { precision: 78, scale: 0 }),
   authMinToAtomic: numeric("auth_min_to_atomic", { precision: 78, scale: 0 }),
@@ -1090,6 +1095,7 @@ export const conversions = pgTable("conversions", {
   uniqueIndex("conversions_org_ref").on(t.orgId, t.ref),
   index("conversions_org_state").on(t.orgId, t.state),
   index("conversions_provider_ref").on(t.orgId, t.provider, t.providerRef),
+  index("conversions_org_authority").on(t.orgId, t.authorityRootId),
 ]);
 
 /** Two-person exception review for a conversion stuck IN_DOUBT or REVIEW_REQUIRED. Approval releases only the reserve. */

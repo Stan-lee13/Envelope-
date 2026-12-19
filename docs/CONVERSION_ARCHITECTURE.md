@@ -128,6 +128,43 @@ person to enter a reference, shows the full quote (pay, fee, receive, protected 
 expiry, fingerprint), then walks `authorize → reserve → execute → read-back`, with the event trail and receipt
 signature check. Mock, sandbox and live modes are labelled separately.
 
+## 3b. Signed asset-aware conversion authority (Stage 3, directive 4.3 and 8.2)
+
+The legacy Envelope carries fiat-style caps and cannot name an asset, a provider or a conversion fee ceiling.
+Agent conversions therefore use a separate, versioned authority in `lib/conversion/authority.ts` (pure,
+WebCrypto Ed25519). Its signature domains (`envelope-conversion-authority/1`, `envelope-conversion-intent/1`)
+are new, so these objects can never be replayed as legacy Envelope blocks, spends or transfers.
+
+- **Authority block**: `issuer`, `holder`, `authorityId`, unique `id`, `parentId`, `holderLabel`, `issuedAt`,
+  and caps: one `fromAssetId`, sorted `toAssets`, sorted `providers`, `perConversionMaxAtomic`,
+  `totalBudgetAtomic`, `maxFeeAtomic`, `maxSlippageBps`, `notAfter`. Block 0 is the root: `id = authorityId`,
+  `parentId = null`, signed by the organization principal (`issuer`). A child block is signed by its parent's
+  `holder` and may only narrow: assets, providers, per-conversion amount, total budget, fee, slippage and
+  expiry. Source asset must stay the same; every rule is checked and reported as a violation code.
+- **Intent**: `envelope-conversion-intent/1`, signed by the leaf holder. It names the authority root, leaf
+  block, provider, exact source asset/amount, destination asset, fee ceiling, minimum destination amount,
+  slippage ceiling, unique `reference`, `at` and `expiresAt`. It must fit the leaf caps and expire no later
+  than the authority.
+- **Stateful rules** (`lib/conversion/service.ts`, `authorizeConversion`): the chain and intent are re-verified
+  on every authorization whatever the caller did before. The owner is forced to the leaf holder (agent). The
+  route resolves the organization only from the root issuer's active `principals` mapping and requires a
+  non-frozen `accounts` row for the leaf holder in that organization; the request body never names the
+  organization. The quoted provider, pair, exact source amount, fee, slippage and reference must match the
+  intent. Aggregate budget is checked against every block in the chain by summing committed conversions
+  that carry that block id (`conversions.authority_block_ids`) under a per-authority advisory lock; released
+  or rejected/expired conversions do not consume budget. The verified chain snapshot, root id, block ids and
+  leaf key are stored on the conversion row (migration `0024`). Source funds still reserve in the asset journal
+  and settlement still posts the same balanced entry and signed receipt as a human-authorized conversion.
+- **Route**: `POST /api/conversions/agent` (`signed-agent`, rate-limited). It verifies the signed authority,
+  requests a fresh quote from an allowed provider, authorizes, reserves and executes. There is no separate
+  signed quote route and no human session: the signed authority plus intent is the authorization for this
+  autonomous flow. `POST /api/conversions/quotes` and the other human routes remain session-authenticated.
+  Production still refuses a non-live provider in `requestQuote`, so mock conversion works only outside
+  production.
+- **Not yet included**: revocation of a conversion authority block; the operator can refuse by revoking the
+  principal mapping or freezing the agent account, and the chain expires. Partial fills, multi-provider
+  routing and a dedicated agent quote-only route are out of scope for this stage.
+
 ## 4. Service API (`lib/conversion`, re-exported from `lib/conversion/index.ts`)
 
 | Function | Purpose |
@@ -140,6 +177,9 @@ signature check. Mock, sandbox and live modes are labelled separately.
 | `conversionById` / `conversionByRef` / `conversionsFor` / `conversionEventsFor` | Org-scoped reads. |
 | `verifyConversionReceipt(receipt)` | Verifies the receipt's Ed25519 signature. |
 | `validateProviderQuote`, `quoteFingerprint`, `expectedToAtomic` | Pure validation helpers. |
+| `executeAgentConversion({authority:{chain,intent}})` | Signed-agent flow: verify authority and intent, resolve organization and agent account, quote, authorize, reserve and execute. |
+| `verifyConversionAuthorityChain(chain, at)` / `verifyConversionIntent(check, signed, at)` | Pure verification of the asset-aware conversion authority chain and intent. |
+| `signConversionAuthorityBlock(privateKey, body)` / `signConversionIntent(privateKey, body)` | Signing helpers for the new versioned domains. |
 | `MockConversionProvider` | Deterministic simulator with scenario, clock and read-back queue hooks. |
 | `getConversionProvider` / `registerConversionProvider` / `listConversionProviders` | Provider registry; unknown ids refuse. |
 
@@ -160,8 +200,12 @@ concurrent reservations and concurrent executions on real PostgreSQL; cross-tena
 ## 6. Limits and honesty
 
 - The mock provider is a simulator (`mode: "mock"`, `live: false`). No provider was contacted.
-- No HTTP API, SDK or UI exposes conversion yet; the service API is server-side only.
-- `REVIEW_REQUIRED` states require an operator workflow (not implemented in Phase 2).
+- The HTTP API exposes conversion (Stage 5) and the signed-agent conversion route (Stage 3). There is no
+  agent quote-only route: an agent requests execution through `POST /api/conversions/agent`.
+- `REVIEW_REQUIRED` states require an operator workflow (not implemented in Phase 2); conversion exception
+  reviews are proposed and decided through the session routes.
+- A conversion authority block cannot be revoked before its expiry yet; revoking the principal mapping or
+  freezing the agent account stops new agent conversions.
 - A quote is single-use; there is no partial fill or multi-provider routing.
 - Live conversion requires a provider with credentials/approval and legal review (see
   `docs/PROVIDER_EVALUATION.md`).

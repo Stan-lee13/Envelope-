@@ -368,12 +368,29 @@ export const handlers: Record<string, Handler> = {
   },
 
   // ---- Conversions: human-authorized, organization-scoped (Stage 5) ----
-  // Agents have no conversion route here on purpose. An autonomous agent conversion needs explicit,
-  // asset-aware delegated authority, which the signed Envelope does not express yet.
+  // Human-authorized routes use the signed-in user's organization. The autonomous agent route (Stage 3)
+  // requires a signed asset-aware conversion authority chain plus a signed intent; there is no session.
   "GET /api/conversions": async ({ scope }) => scope ? { body: { scope: "organization", conversions: await CV.conversionsFor(scope.orgId) } } : NO_SESSION,
   "GET /api/conversions/reviews": async ({ scope }) => scope ? { body: { scope: "organization", reviews: await CV.conversionReviewsFor(scope.orgId) } } : NO_SESSION,
   "GET /api/conversions/assets": async () => ({ body: { assets: listAssets() } }),
   "GET /api/conversions/providers": async () => ({ body: { providers: CV.describeConversionProviders() } }),
+  /**
+   * Autonomous agent conversion: signed authority chain + signed conversion intent. The organization comes
+   * from the root issuer's principal mapping and the agent account must belong to it; the body never names
+   * the organization. The service requests a fresh quote, enforces the signed caps and aggregate budget,
+   * reserves source funds in the asset journal and executes in one request. Production still refuses a
+   * non-live provider. No human session is involved because the signed authority is the authorization.
+   */
+  "POST /api/conversions/agent": async ({ body }) => {
+    const b = z.object({
+      authority: z.object({
+        chain: z.array(z.any()).min(1).max(8),
+        intent: z.object({ request: z.any(), sig: z.string().min(1) }),
+      }),
+    }).parse(body);
+    const conversion = await CV.executeAgentConversion({ authority: b.authority as Parameters<typeof CV.executeAgentConversion>[0]["authority"] });
+    return { body: { scope: "agent", conversion, transaction: conversionTransactionIdentity(conversion) } };
+  },
   "POST /api/conversions/quotes": async ({ body, scope }) => {
     if (!scope) return NO_SESSION;
     const b = z.object({
