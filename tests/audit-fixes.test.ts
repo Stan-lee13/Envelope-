@@ -13,6 +13,8 @@ import * as E from "../lib/envelope/core";
 describe("audit fixes (pure policy)", () => {
   const secure = (): NodeJS.ProcessEnv => ({
     NODE_ENV: "production",
+    ENVELOPE_DEPLOYMENT_MODE: "server",
+    DATABASE_URL: "postgres://user:pass@db.example/envelope",
     AUTH_SECRET: "x".repeat(40),
     AUTH_OIDC_ISSUER: "https://idp.example",
     AUTH_OIDC_CLIENT_ID: "id",
@@ -212,6 +214,8 @@ d("audit fixes (real PostgreSQL)", async () => {
     expect(pub).not.toBeNull();
     expect(pub).not.toHaveProperty("balance");
     expect(pub).not.toHaveProperty("record");
+    expect(pub).not.toHaveProperty("cards");
+    expect(pub).not.toHaveProperty("accounts");
     expect(JSON.stringify(pub)).not.toContain("ledger");
   });
 

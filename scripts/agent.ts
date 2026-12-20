@@ -198,10 +198,11 @@ switch (cmd) {
     break;
   }
   case "cards": {
-    const pk = await publicKeyOf(need("as"));
-    const p = await gateway.agent(pk).catch((e) => { console.error(e instanceof EnvelopeError ? said(e) : String(e)); process.exit(1); });
-    if (!p.cards?.length) console.log(`${args.as} has issued no cards.`);
-    for (const c of p.cards ?? []) console.log(`${c.number}  ${c.state.padEnd(9)} ${c.label} → ${c.merchant.label}: ${usd(c.perChargeMinor)} a charge, ${c.charges} of ${c.maxCharges} used, ${usd(c.chargedMinor)} charged  (${c.id})`);
+    const who = await agentNamed(need("as"));
+    const p = await who.selfProfile().catch((e) => { console.error(e instanceof EnvelopeError ? said(e) : String(e)); process.exit(1); });
+    const cards = (p?.cards as Array<{ number: string; state: string; label: string; merchant: { label: string }; perChargeMinor: number; charges: number; maxCharges: number; chargedMinor: number; id: string }> | undefined) ?? [];
+    if (!cards.length) console.log(`${args.as} has issued no cards.`);
+    for (const c of cards) console.log(`${c.number}  ${c.state.padEnd(9)} ${c.label} → ${c.merchant.label}: ${usd(c.perChargeMinor)} a charge, ${c.charges} of ${c.maxCharges} used, ${usd(c.chargedMinor)} charged  (${c.id})`);
     break;
   }
   case "cancel-card": {
@@ -226,9 +227,9 @@ switch (cmd) {
     break;
   }
   case "balance": {
-    const pk = await publicKeyOf(need("as"));
-    const p = await gateway.agent(pk).catch((e) => { if (e instanceof EnvelopeError && e.kind === "gateway") return null; console.error(e instanceof EnvelopeError ? e.message : String(e)); process.exit(1); });
-    const x = p as { balanceMinor?: number | null; balanceFrozen?: boolean; perPaymentMinor?: number | null };
+    const who = await agentNamed(need("as"));
+    const p = await who.selfProfile().catch((e) => { if (e instanceof EnvelopeError && e.kind === "gateway") return null; console.error(e instanceof EnvelopeError ? e.message : String(e)); process.exit(1); });
+    const x = (p ?? {}) as { balanceMinor?: number | null; balanceFrozen?: boolean; perPaymentMinor?: number | null };
     if (x.balanceMinor == null) { console.error(`${args.as} has no account that keeps a balance.`); process.exit(1); }
     console.log(`${args.as}: ${usd(x.balanceMinor)}${x.balanceFrozen ? " · FROZEN by its owner" : ""}${x.perPaymentMinor ? ` · may pay at most ${usd(x.perPaymentMinor)} at once` : ""}`);
     break;
@@ -364,7 +365,8 @@ switch (cmd) {
     const p = await gateway.agent(pk).catch((e) => { console.error(e instanceof EnvelopeError ? said(e) : String(e)); process.exit(1); });
     console.log(`${p.label} · account ${p.account} · first seen ${p.firstSeenAt}`);
     if (p.receives) console.log(`  Can be paid as ${p.receives.payee} (answers for it: ${p.receives.owner.label}; settles to ${p.receives.settlesTo}).`);
-    for (const a of p.accounts) console.log(`  ${a.state} · "${a.rootTitle}" · ${usd(a.availableMinor)} available of ${usd(a.caps.limit)} · behind it: ${a.sponsors.map((x) => x.label).join(" → ")}`);
+    // The public profile is identity only: envelope limits and balances are private to the agent and its organization.
+    console.log(`  Holds ${(p as { envelopes?: number }).envelopes ?? 0} envelope(s); limits and balances are private.`);
     console.log(`  ${GATEWAY}/a/${pk}`);
     break;
   }

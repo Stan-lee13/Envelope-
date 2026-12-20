@@ -832,6 +832,12 @@ export const concordiumPayments = pgTable("concordium_payments", {
   settlementEntryId: bigint("settlement_entry_id", { mode: "number" }).references(() => journalEntries.id),
   /** Canonical hash of the wallet payload claimed for settlement. Null until claimed. Used to bind a retry to the first payload. */
   settlePayloadHash: text("settle_payload_hash"),
+  /** One active settlement attempt id per payment; null until claimed. */
+  settleAttemptId: text("settle_attempt_id"),
+  /** Settlement phase: claimed (verification pending), verified (settlement not started), submitting (external settle may have started). */
+  settlePhase: text("settle_phase", { enum: ["claimed", "verified", "submitting"] }),
+  /** When the current settlement attempt was claimed. Used with settlePhase to resume an abandoned attempt safely. */
+  settleClaimedAt: ts("settle_claimed_at"),
   problems: jsonb("problems").$type<Array<{ code: string; detail: string }>>().notNull().default([]),
   createdAt: ts("created_at").notNull().defaultNow(),
   submittedAt: ts("submitted_at"),

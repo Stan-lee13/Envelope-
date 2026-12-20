@@ -7,16 +7,16 @@
  *
  * Nothing here writes a PayPal column, and nothing here holds a key.
  */
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { getDb } from "../db";
-import { blocks, concordiumIdentities, concordiumPayments, concordiumWalletBindings, roots, type ConcordiumPayment } from "../db/schema";
+import { blocks, concordiumIdentities, concordiumPayments, concordiumWalletBindings, journalEntries, journalPostings, roots, type ConcordiumPayment } from "../db/schema";
 import { visibleTo, type TenantScope } from "../db/tenant-context";
 import * as E from "../envelope/core";
 import { newId } from "../ids";
 import type { ConcordiumPaymentState } from "../db/schema";
 import type { SigningFacts, SigningGate } from "./authorization";
 import { readNetworkConfig } from "./config";
-import { postJournalEntry, ensureLedgerAccount, provisionAssetAccount, fundAssetAccount, reverseJournalEntry } from "../accounting/journal";
+import { postJournalEntry, ensureLedgerAccount, provisionAssetAccount, reverseJournalEntry } from "../accounting/journal";
 
 type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -122,10 +122,15 @@ export async function registerDirectWalletRoot(input: { chain: E.Envelope; princ
     return { ok: false as const, problems: [{ code: "MALFORMED" as const, at: root.id, detail: "the ceiling must be a positive whole number of minor units within the gateway's limit" }] };
   }
   const db = getDb();
-  const existing = await db.query.roots.findFirst({ where: eq(roots.id, root.id) });
-  if (existing) return { ok: true as const, root: existing, duplicate: true };
   const hash = await E.blockHash(input.chain[0]!);
-  const created = await db.transaction(async (tx) => {
+  // An existing root id may be treated as an idempotent duplicate only when it belongs to the same organization
+  // and its stored block hashes to the same canonical signed content. Otherwise it is a safe refusal that
+  // discloses nothing about the existing record.
+  const existing = await db.query.roots.findFirst({ where: eq(roots.id, root.id) });
+  if (existing) return duplicateRootDecision(db, existing, input.orgId, hash);
+  let created: RootRow;
+  try {
+    created = await db.transaction(async (tx) => {
     const [row] = await tx.insert(roots).values({
       id: root.id, principal: root.issuer, orgId: input.orgId, principalName: (input.principalName ?? "Principal").slice(0, 80), title: (input.title ?? "Concordium envelope").slice(0, 120),
       currency: root.caps.currency, limitMinor: root.caps.limit, status: "ACTIVE", railProvider: "concordium", fundingMode: "direct-wallet",
@@ -147,8 +152,30 @@ export async function registerDirectWalletRoot(input: { chain: E.Envelope; princ
       }
     }
     return row!;
-  });
+    });
+  } catch (e) {
+    // Two concurrent registrations of the same root: the loser re-reads and applies the same ownership/hash rule.
+    if (isUniqueViolation(e)) {
+      const again = await db.query.roots.findFirst({ where: eq(roots.id, root.id) });
+      if (again) return duplicateRootDecision(db, again, input.orgId, hash);
+    }
+    throw e;
+  }
   return { ok: true as const, root: created, duplicate: false };
+}
+
+type RootRow = typeof roots.$inferSelect;
+export type RootConflict = { ok: false; refusal: "ROOT_CONFLICT"; detail: string };
+
+async function duplicateRootDecision(db: Db, existing: RootRow, orgId: string | null, hash: string): Promise<{ ok: true; root: RootRow; duplicate: true } | RootConflict> {
+  const refuse: RootConflict = {
+    ok: false, refusal: "ROOT_CONFLICT",
+    detail: "A root with this id already exists under different signed content or another organization. Choose a new root id.",
+  };
+  if ((existing.orgId ?? null) !== (orgId ?? null)) return refuse;
+  const block = await db.query.blocks.findFirst({ where: and(eq(blocks.rootId, existing.id), eq(blocks.id, existing.id)) });
+  if (!block || block.hash !== hash) return refuse;
+  return { ok: true, root: existing, duplicate: true };
 }
 
 export type ReservationResult = { ok: true; rootId: string; orgId: string | null } | { ok: false; reason: string; detail: string };
@@ -357,9 +384,25 @@ export async function settleAuthority(paymentId: string, chainIds: string[], amo
         const ownerKind = changed.agentKey ? "agent" : "organization";
         const ownerId = changed.agentKey ? changed.agentKey : changed.orgId!;
         const owner = await provisionAssetAccount({ orgId: changed.orgId, ownerKind, ownerId, assetId: registryAssetId }, tx);
-        // Fund the owner's available balance on demand so the owner-liability neg check cannot block a real
-        // settlement. Idempotent per payment (a duplicate ref returns the existing entry). Errors propagate.
-        await fundAssetAccount({ orgId: changed.orgId, ownerKind, ownerId, assetId: registryAssetId, amount: amountAtomic, ref: `concordium:${changed.id}:fund` }, tx);
+        // Direct-wallet funds are held by the owner's wallet, NOT by Envelope. Record the opening evidence against
+        // an explicitly labelled external wallet account (never an "operator" account that would imply custody),
+        // bound to this payment's on-chain transaction. Idempotent per payment.
+        const wallet = await ensureLedgerAccount({
+          orgId: changed.orgId, code: `concordium:external-wallet-funding:${changed.network}:${registryAssetId}`,
+          name: `External direct-wallet funds for ${changed.assetSymbol} on ${changed.network} (not held by Envelope)`,
+          type: "asset", assetId: registryAssetId,
+        }, tx);
+        await postJournalEntry({
+          orgId: changed.orgId,
+          kind: "funding",
+          ref: `concordium:${changed.id}:fund`,
+          description: `External direct-wallet funds evidenced by transaction ${extra.transactionHash}`,
+          postings: [
+            { accountId: wallet.id, assetId: registryAssetId, atomic: amountAtomic, memo: "external wallet funds (not held by Envelope)" },
+            { accountId: owner.accounts.available, assetId: registryAssetId, atomic: -amountAtomic, memo: "owner available" },
+          ],
+          metadata: { fundingSource: "external-direct-wallet", paymentId: changed.id, transactionHash: extra.transactionHash, network: changed.network, custody: "none" },
+        }, tx);
         // External-settlement account: records CCD settled on the external chain (not held by the gateway).
         const external = await ensureLedgerAccount({
           orgId: changed.orgId, code: `concordium:external-settlement:${registryAssetId}`,
@@ -434,7 +477,10 @@ export async function insertPayment(input: NewPayment) {
  * resource. That is the difference between a retry and a second delivery.
  */
 export async function claimMerchantPayment(input: NewPayment & { intentHash: string }) {
-  const [row] = await getDb().insert(concordiumPayments).values({ id: newId("ccp"), ...input })
+  const [row] = await getDb().insert(concordiumPayments).values({
+    id: newId("ccp"), ...input,
+    settlePayloadHash: input.intentHash, settleAttemptId: newId("catt"), settlePhase: "claimed", settleClaimedAt: new Date(),
+  })
     .onConflictDoNothing({ target: concordiumPayments.intentHash })
     .returning();
   if (row) return { row, duplicate: false as const };
@@ -449,21 +495,93 @@ export async function paymentById(id: string) {
   return getDb().query.concordiumPayments.findFirst({ where: eq(concordiumPayments.id, id) });
 }
 
+/** A settlement claim older than this may be resumed when it never reached the external settle call. */
+export const SETTLEMENT_LEASE_MS = 120_000;
+
 /**
  * Atomically claim a payment for one settlement attempt bound to a canonical payload hash.
- * Returns the claimed row, or null if another attempt already claimed it (or the hash differs).
+ *
+ * Exactly one request wins: the UPDATE requires an unclaimed payment (`settle_payload_hash IS NULL`) in a
+ * settleable state. A matching payload hash on an already-claimed payment does NOT allow a second active claim;
+ * see `resumeSettlementClaim` for the only safe recovery path.
  */
 export async function claimSettlement(paymentId: string, payloadHash: string, settleable: ConcordiumPaymentState[]): Promise<ConcordiumPayment | null> {
   const db = getDb();
   const [row] = await db.update(concordiumPayments).set({
     status: "VERIFYING",
     settlePayloadHash: payloadHash,
+    settleAttemptId: newId("catt"),
+    settlePhase: "claimed",
+    settleClaimedAt: new Date(),
   }).where(and(
     eq(concordiumPayments.id, paymentId),
     inArray(concordiumPayments.status, settleable),
-    or(isNull(concordiumPayments.settlePayloadHash), eq(concordiumPayments.settlePayloadHash, payloadHash)),
+    isNull(concordiumPayments.settlePayloadHash),
   )).returning();
   return row ?? null;
+}
+
+/**
+ * Resume an abandoned settlement attempt with the SAME payload hash, only when it is proven that external
+ * settlement cannot have started: the phase is `claimed` or `verified` (never `submitting`), no transaction hash
+ * is stored, and the lease has expired. A different payload can never take over a claimed payment.
+ */
+export async function resumeSettlementClaim(
+  paymentId: string, payloadHash: string,
+  opts: { leaseMs?: number; direction?: "buyer" | "merchant" } = {},
+): Promise<ConcordiumPayment | null> {
+  const leaseMs = opts.leaseMs ?? SETTLEMENT_LEASE_MS;
+  const cutoff = new Date(Date.now() - leaseMs);
+  const [row] = await getDb().update(concordiumPayments).set({
+    status: "VERIFYING",
+    settleAttemptId: newId("catt"),
+    settlePhase: "claimed",
+    settleClaimedAt: new Date(),
+  }).where(and(
+    eq(concordiumPayments.id, paymentId),
+    eq(concordiumPayments.settlePayloadHash, payloadHash),
+    inArray(concordiumPayments.status, ["VERIFYING", "IN_DOUBT"]),
+    isNull(concordiumPayments.transactionHash),
+    inArray(concordiumPayments.settlePhase, ["claimed", "verified"]),
+    ...(opts.direction ? [eq(concordiumPayments.direction, opts.direction)] : []),
+    isNotNull(concordiumPayments.settleClaimedAt),
+    lte(concordiumPayments.settleClaimedAt, cutoff),
+  )).returning();
+  return row ?? null;
+}
+
+/**
+ * Move the active attempt forward: claimed -> verified (after facilitator verification), verified -> submitting
+ * (immediately before the external settle call). Conditional on the attempt id and the expected phase, so one
+ * attempt alone can drive the external call.
+ */
+export async function markSettlementPhase(paymentId: string, attemptId: string, to: "verified" | "submitting"): Promise<boolean> {
+  const from = to === "verified" ? "claimed" : "verified";
+  const [row] = await getDb().update(concordiumPayments).set({
+    settlePhase: to,
+    ...(to === "submitting" ? { submittedAt: new Date() } : {}),
+  }).where(and(
+    eq(concordiumPayments.id, paymentId),
+    eq(concordiumPayments.settleAttemptId, attemptId),
+    eq(concordiumPayments.settlePhase, from),
+  )).returning({ id: concordiumPayments.id });
+  return Boolean(row);
+}
+
+/**
+ * Authenticated operational detail for one payment's settlement journal entry: ids and postings. The public proof
+ * projection deliberately exposes only a balanced/posting-count result instead.
+ */
+export async function paymentSettlementJournal(payment: Pick<ConcordiumPayment, "orgId" | "settlementEntryId">) {
+  if (payment.orgId == null || typeof payment.settlementEntryId !== "number") return null;
+  const db = getDb();
+  const entry = await db.query.journalEntries.findFirst({ where: eq(journalEntries.id, payment.settlementEntryId) });
+  if (!entry) return null;
+  const postings = await db.select().from(journalPostings).where(eq(journalPostings.entryId, entry.id));
+  const sums = new Map<string, bigint>();
+  for (const p of postings) sums.set(p.assetId, (sums.get(p.assetId) ?? 0n) + BigInt(String(p.atomic)));
+  const balanced = postings.length > 0 && [...sums.values()].every((v) => v === 0n);
+  return { entryId: entry.id, kind: entry.kind, ref: entry.ref, balanced, postings: postings.map((p) => ({ accountId: p.accountId, assetId: p.assetId, atomic: String(p.atomic) })) };
 }
 
 /** Public, signed-only read of one Concordium payment by id, without organization scoping. */
@@ -559,6 +677,9 @@ export async function paymentsVisible(scope: TenantScope | null | undefined, lim
 }
 
 /** Payments that may still resolve on the chain: submitted, verifying, or in doubt. Used by the recovery sweep. */
-export async function inDoubtPayments(limit = 100): Promise<ConcordiumPayment[]> {
-  return getDb().select().from(concordiumPayments).where(inArray(concordiumPayments.status, ["SUBMITTED", "VERIFYING", "IN_DOUBT"])).orderBy(desc(concordiumPayments.createdAt)).limit(limit);
+export async function inDoubtPayments(limit = 100, direction?: "buyer" | "merchant"): Promise<ConcordiumPayment[]> {
+  return getDb().select().from(concordiumPayments).where(and(
+    inArray(concordiumPayments.status, ["SUBMITTED", "VERIFYING", "IN_DOUBT"]),
+    ...(direction ? [eq(concordiumPayments.direction, direction)] : []),
+  )).orderBy(desc(concordiumPayments.createdAt)).limit(limit);
 }

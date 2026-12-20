@@ -194,7 +194,12 @@ export function concordiumPaymentRestriction(env: Record<string, string | undefi
 }
 
 export function capabilities(config: ConcordiumConfig = readConfig()) {
-  const problems = parsePltList(config.env[config.network.id === "concordium-mainnet" ? "ENVELOPE_CONCORDIUM_PLT_MAINNET" : "ENVELOPE_CONCORDIUM_PLT_TESTNET"]).problems;
+  const configuredPlts = parsePltList(config.env[config.network.id === "concordium-mainnet" ? "ENVELOPE_CONCORDIUM_PLT_MAINNET" : "ENVELOPE_CONCORDIUM_PLT_TESTNET"]);
+  // Approach A: PLT settlement and accounting are not implemented. A configured PLT is reported as a problem and
+  // is NOT advertised as a supported payment asset; until full accounting exists, only native CCD is settleable.
+  const problems = [...configuredPlts.problems, ...configuredPlts.assets.map((a) => `${a.id}: PLT settlement is not supported yet; only native CCD can be settled`)];
+  // Only assets with complete settlement accounting are advertised to merchants and Agent Cards.
+  const payableAssets = config.network.assets.filter((a) => a.kind === "CCD");
   const restricted = concordiumPaymentRestriction(config.env);
   const configured = Boolean(config.network.facilitator) && config.signer !== "none" && !restricted;
   // A wallet handoff returns a proposal, not a payment. Calling that "x402 support" would tell a merchant or an
@@ -205,7 +210,7 @@ export function capabilities(config: ConcordiumConfig = readConfig()) {
     network: config.network.id,
     caip2: config.network.caip2,
     registry: config.network.registry,
-    assets: config.network.assets,
+    assets: payableAssets,
     assetProblems: problems,
     identity: Boolean(config.network.registry.cis8004) && Boolean(config.registryUrl),
     payments: configured,

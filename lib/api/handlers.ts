@@ -251,7 +251,10 @@ export const handlers: Record<string, Handler> = {
     const chainBlocks = payment.chainIds?.length
       ? await db.select().from(blocks).where(inArray(blocks.id, payment.chainIds))
       : [];
-    let journal: { entryId: number; kind: string; ref: string; postings: Array<{ accountId: string; assetId: string; atomic: string }>; balanced: boolean } | null = null;
+    // Public proof contract: enough to verify the signed authority and the chain transaction, and deliberately
+    // no private organization accounting records. No journal entry id, ledger account id, private reference or
+    // raw posting; no live spent/reserved counters. Balanced is a designed public verification result only.
+    let journal: { balanced: boolean; postingCount: number } | null = null;
     if (typeof payment.settlementEntryId === "number") {
       const entry = await db.query.journalEntries.findFirst({ where: eq(journalEntries.id, payment.settlementEntryId) });
       if (entry) {
@@ -259,10 +262,10 @@ export const handlers: Record<string, Handler> = {
         const sums = new Map<string, bigint>();
         for (const p of postings) sums.set(p.assetId, (sums.get(p.assetId) ?? 0n) + BigInt(String(p.atomic)));
         const balanced = postings.length > 0 && [...sums.values()].every((v) => v === 0n);
-        journal = { entryId: entry.id, kind: entry.kind, ref: entry.ref, postings: postings.map((p) => ({ accountId: p.accountId, assetId: p.assetId, atomic: String(p.atomic) })), balanced };
+        journal = { balanced, postingCount: postings.length };
       }
     }
-    return { body: { scope: "public", payment: { id: payment.id, direction: payment.direction, status: payment.status, network: payment.network, asset: { id: payment.assetId, symbol: payment.assetSymbol, decimals: payment.decimals }, amountAtomic: payment.amountAtomic, transaction: payment.transactionHash, finality: payment.finality, createdAt: payment.createdAt, finalizedAt: payment.finalizedAt }, transaction: publicTransactionIdentity(tx), receipt: payment.receipt ?? null, authority: { rootId: payment.rootId, chainIds: payment.chainIds ?? [], blocks: chainBlocks.map((b) => ({ id: b.id, holder: b.holderLabel, limit: b.caps?.limit ?? null, spent: b.spentMinor, reserved: b.reservedMinor })) }, journal } };
+    return { body: { scope: "public", payment: { id: payment.id, direction: payment.direction, status: payment.status, network: payment.network, asset: { id: payment.assetId, symbol: payment.assetSymbol, decimals: payment.decimals }, amountAtomic: payment.amountAtomic, transaction: payment.transactionHash, finality: payment.finality, createdAt: payment.createdAt, finalizedAt: payment.finalizedAt }, transaction: publicTransactionIdentity(tx), receipt: payment.receipt ?? null, authority: { rootId: payment.rootId, chainIds: payment.chainIds ?? [], blocks: chainBlocks.map((b) => ({ id: b.id, holder: b.holderLabel, limit: b.caps?.limit ?? null, currency: b.caps?.currency ?? null, notAfter: b.caps?.notAfter ?? null })) }, journal } };
   },
 
   "GET /api/agents": async () => ({ body: { agents: await G.recentAgents(12) } }),
@@ -279,6 +282,26 @@ export const handlers: Record<string, Handler> = {
     if (!p) return { status: 404, body: { error: "No agent with that key has been seen by this gateway." } };
     // Public identity only: balances, ledger, limits, refused requests and card terms belong to the organization.
     return { body: { ...p, mode: railMode(), demo: await isDemoAgent(key), bankDemo: await isBankDemoAgent(key) } };
+  },
+
+  /**
+   * An agent's own operational view: balance, cards and receiving details. Signed by the agent's own key, because
+   * these are private to the agent (the public profile is identity only). A signed read is not a session.
+   */
+  "POST /api/agents/self": async ({ body }) => {
+    const p = z.object({ signed: z.object({ request: z.any(), sig: z.string(), by: z.string().regex(KEY) }) }).safeParse(body);
+    if (!p.success) return { status: 401, body: { error: "Sign the request with the agent's own key." } };
+    const key = p.data.signed.by;
+    if (p.data.signed.request?.subject !== key || !(await E.verifyReadSignature(p.data.signed as never, "treasury", key))) {
+      return { status: 401, body: { error: "A signed read may only read the agent that signed it." } };
+    }
+    const full = await G.agentProfile(key);
+    if (!full) return { status: 404, body: { error: "No agent with that key has been seen by this gateway." } };
+    return { body: {
+      key: full.key, account: full.account, label: full.label, receives: full.receives, balance: full.balance,
+      balanceMinor: full.balance?.minor ?? null, balanceFrozen: full.balance?.frozen ?? false, perPaymentMinor: full.balance?.perPaymentMinor ?? null,
+      cards: await B.cardsOf(key),
+    } };
   },
 
   /** An agent's record, signed by the gateway so the agent can show it to anyone. */
@@ -598,7 +621,7 @@ export const handlers: Record<string, Handler> = {
   "POST /api/concordium/bindings": CC.createBinding,
   /** Present both proofs against one challenge. */
   "POST /api/concordium/bindings/verify": CC.verifyBinding,
-  "POST /api/concordium/roots": async ({ body, scope }) => scope ? { body: await CC.registerDirectWalletRootEndpoint(body as { chain: unknown; principalName?: string; title?: string }, scope.orgId) } : NO_SESSION,
+  "POST /api/concordium/roots": async ({ body, scope }) => scope ? CC.registerDirectWalletRootEndpoint(body as { chain: unknown; principalName?: string; title?: string }, scope.orgId) : NO_SESSION,
   /** Record a registration the gateway itself read from the registry and checked. */
   "POST /api/concordium/identities": CC.recordIdentity,
   /** Verify a signed Concordium payment intent, reserve the budget, and ask the signer for a proposal. */
