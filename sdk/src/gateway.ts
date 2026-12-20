@@ -50,8 +50,12 @@ export class Gateway {
       const ctl = new AbortController();
       const timer = setTimeout(() => ctl.abort(), this.timeoutMs);
       try {
-        const baseHeaders = payload === undefined ? { accept: "application/json" } : { "content-type": "application/json", accept: "application/json" };
-        const res = await this.fetchImpl(`${this.url}${path}`, { method, headers: { ...baseHeaders, ...(headers ?? {}) }, body: payload, signal: ctl.signal });
+        // Build Headers explicitly: a conditional object literal is inferred as a union that is not assignable
+        // to HeadersInit. Caller headers are preserved; defaults are added only when the caller did not set them.
+        const requestHeaders = new Headers(headers);
+        if (!requestHeaders.has("accept")) requestHeaders.set("accept", "application/json");
+        if (payload !== undefined && !requestHeaders.has("content-type")) requestHeaders.set("content-type", "application/json");
+        const res = await this.fetchImpl(`${this.url}${path}`, { method, headers: requestHeaders, body: payload, signal: ctl.signal });
         const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
         if (res.status === 429 || res.status === 503) { last = new EnvelopeError(typeof json.error === "string" ? json.error : `The gateway answered ${res.status}.`, { kind: "gateway", status: res.status, body: json }); continue; }
         return { status: res.status, json };
@@ -99,6 +103,8 @@ export class Gateway {
   async reference(key: string): Promise<Reference> { return (await this.ok<{ reference: Reference }>("GET", `/api/agents/${encodeURIComponent(key)}/reference`)).reference; }
   /** A receipt with its full chain, and the gateway's comparison of it with PayPal's own records, made now. */
   receipt(spendId: string): Promise<ReceiptResponse> { return this.ok("GET", `/api/spends/${encodeURIComponent(spendId)}`); }
+  /** The agent's own operational view (balance, cards, receiving details), signed by the agent's key. */
+  self(signed: SignedRead): Promise<Record<string, unknown>> { return this.ok("POST", "/api/agents/self", { signed }); }
   /** The proof graph of an envelope, or of one payment in it. */
   proof(rootId: string, spendId?: string): Promise<Record<string, unknown>> { return this.ok("GET", `/api/proof/${encodeURIComponent(rootId)}${spendId ? `/${encodeURIComponent(spendId)}` : ""}`); }
   card(cardId: string): Promise<Card> { return this.ok("GET", `/api/cards/${encodeURIComponent(cardId)}`); }

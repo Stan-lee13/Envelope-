@@ -14,8 +14,10 @@
  * loss, so "additive" is a checked fact rather than a claim.
  */
 import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import postgres from "postgres";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
@@ -31,6 +33,20 @@ const root = path.resolve("drizzle");
 const work = mkdtempSync(path.join(tmpdir(), "envelope-migrations-"));
 const fail = (m) => { console.error(`FAIL: ${m}`); process.exitCode = 1; };
 const ok = (m) => console.log(`ok   ${m}`);
+
+/**
+ * The canonical asset registry is the single source of truth: `lib/assets/registry.ts`. Read it through tsx so
+ * this check compares the persisted `assets` rows against the registry itself, not against a copied number.
+ */
+function loadCanonicalAssets() {
+  const registryUrl = pathToFileURL(path.resolve("lib/assets/registry.ts")).href;
+  const tsxCli = path.resolve("node_modules/tsx/dist/cli.mjs");
+  const code = `import(${JSON.stringify(registryUrl)}).then((m) => process.stdout.write(JSON.stringify(m.ASSETS)));`;
+  const out = execFileSync(process.execPath, [tsxCli, "--eval", code], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  const assets = JSON.parse(out);
+  if (!Array.isArray(assets) || assets.length === 0) throw new Error("the canonical registry returned no assets");
+  return assets;
+}
 
 const admin = postgres(base, { max: 1, onnotice: () => {} });
 const url = new URL(base);
@@ -138,8 +154,43 @@ try {
     const nowTables = new Set((await s`select table_name from information_schema.tables where table_schema = 'public'`).map((r) => r.table_name));
     const missingAssetTables = assetTables.filter((t) => !nowTables.has(t));
     missingAssetTables.length === 0 ? ok(`multi-asset tables exist: ${assetTables.join(", ")}`) : fail(`multi-asset tables are missing: ${missingAssetTables.join(", ")}`);
-    const seedCount = Number((await s`select count(*)::int as n from assets`)[0].n);
-    seedCount === 12 ? ok("the canonical asset registry was seeded with 12 assets") : fail(`expected 12 seeded assets, found ${seedCount}`);
+    // The canonical registry is the source of truth. Validate every persisted row against `lib/assets/registry.ts`:
+    // no missing asset, no unexpected seed, no field drift, and no duplicate id or canonical identity.
+    const expected = loadCanonicalAssets().map((a) => ({
+      id: a.id, category: a.category, canonical: a.canonical, symbol: a.symbol, name: a.name,
+      chain_id: a.chainId, mint: a.mint, token_standard: a.tokenStandard, decimals: a.decimals, issuer: a.issuer,
+      status: a.status, deposits: a.deposits, withdrawals: a.withdrawals, convertible: a.convertible,
+      providers: a.providers, risk_class: a.riskClass, restricted_jurisdictions: a.restrictedJurisdictions,
+    }));
+    const rows = await s`select id, category, canonical, symbol, name, chain_id, mint, token_standard, decimals, issuer, status, deposits, withdrawals, convertible, providers, risk_class, restricted_jurisdictions from assets order by id`;
+    const rowById = new Map(rows.map((r) => [r.id, r]));
+    const expectedById = new Map(expected.map((a) => [a.id, a]));
+    const missing = expected.filter((a) => !rowById.has(a.id)).map((a) => a.id);
+    const unexpected = rows.filter((r) => !expectedById.has(r.id)).map((r) => r.id);
+    const mismatched = [];
+    for (const a of expected) {
+      const r = rowById.get(a.id);
+      if (!r) continue;
+      const diff = Object.keys(a).filter((k) => JSON.stringify(r[k] ?? null) !== JSON.stringify(a[k] ?? null));
+      if (diff.length) mismatched.push(`${a.id} (${diff.map((k) => `${k}: db=${JSON.stringify(r[k] ?? null)} registry=${JSON.stringify(a[k] ?? null)}`).join(", ")})`);
+    }
+    const duplicateIds = rows.length - new Set(rows.map((r) => r.id)).size;
+    const duplicateCanonical = rows.length - new Set(rows.map((r) => r.canonical)).size;
+    const registryProblems = [
+      missing.length ? `missing from the database: ${missing.join(", ")}` : null,
+      unexpected.length ? `unexpected seed rows: ${unexpected.join(", ")}` : null,
+      mismatched.length ? `field mismatch against lib/assets/registry.ts: ${mismatched.join("; ")}` : null,
+      duplicateIds > 0 ? `${duplicateIds} duplicate asset id(s)` : null,
+      duplicateCanonical > 0 ? `${duplicateCanonical} duplicate canonical identifier(s)` : null,
+    ].filter(Boolean);
+    registryProblems.length === 0
+      ? ok(`the persisted asset registry matches the canonical registry exactly (${expected.length} assets)`)
+      : fail(`the persisted asset registry does not match lib/assets/registry.ts: ${registryProblems.join("; ")}`);
+    const ccdTestnet = rowById.get("native:CCD:concordium-testnet");
+    const ccdMainnet = rowById.get("native:CCD:concordium-mainnet");
+    ccdTestnet && ccdMainnet && ccdTestnet.canonical !== ccdMainnet.canonical && ccdTestnet.chain_id !== ccdMainnet.chain_id
+      ? ok("native CCD testnet and mainnet are distinct assets with distinct chain ids")
+      : fail("native CCD testnet and mainnet must be two distinct assets");
     const ngn = (await s`select decimals, category from assets where canonical = 'iso4217:NGN'`)[0];
     ngn?.decimals === 2 && ngn?.category === "fiat" ? ok("fiat:NGN is registered with 2 decimals") : fail(`fiat:NGN seed is wrong: ${JSON.stringify(ngn)}`);
     const usdcSol = (await s`select decimals, chain_id, mint from assets where id = 'stablecoin:USDC:solana'`)[0];
