@@ -6,6 +6,7 @@ import { clientIp, json, sameOrigin } from "../http";
 import { rateLimit } from "../security/rate-limit";
 import { handlers, run } from "./handlers";
 import { policyFor } from "./route-policy";
+import { deploymentMode } from "../security/startup";
 
 const MAX_BODY_BYTES = 128 * 1024;
 type Opts = { limit?: [name: string, max: number, windowSec: number]; global?: [name: string, max: number, windowSec: number]; sameOrigin?: boolean; /** Refuse callers that are not a browser page of this site (no Origin header). Not authentication: it keeps scripts off the shared demo buttons. */ browserOnly?: boolean };
@@ -15,6 +16,11 @@ export function route(key: keyof typeof handlers & string, opts: Opts = {}) {
   const policy = policyFor(key);
   const hasBody = key.startsWith("POST");
   return async (req: Request, ctx: { params: Promise<Record<string, string>> }) => {
+    // A browser-demo deployment serves the pages, but the gateway runs inside the browser tab. A server-side
+    // financial API call is refused outright, so no real payment operation can be triggered on the server.
+    if (process.env.NODE_ENV === "production" && deploymentMode(process.env) === "browser-demo") {
+      return json({ error: "This deployment runs the gateway in the browser demo (ENVELOPE_DEPLOYMENT_MODE=browser-demo). Server-side gateway APIs are disabled; open the site in a browser to use the local simulator." }, 503);
+    }
     try {
       if (opts.sameOrigin && !sameOrigin(req)) return json({ error: "Cross-origin request refused." }, 403);
       if (opts.browserOnly && !req.headers.get("origin")) return json({ error: "This demo button works from the site itself." }, 403);

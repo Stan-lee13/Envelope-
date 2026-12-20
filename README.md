@@ -59,7 +59,7 @@ Every row below is taken from the two longer tables further down ("What PayPal d
 | The SDK's example program | Ran: [`sdk-run.md`](docs/evidence/sdk-run.md) | 19 tests |
 | A language model driving the agents | Ran: [`model-run.md`](docs/evidence/model-run.md), [`card-run.md`](docs/evidence/card-run.md) | |
 | The auditor: PayPal's Agent Toolkit, cut down to its five read tools | Ran, by the fixed procedure: all 28 listed records found again through the toolkit with the same amounts; a refund the toolkit was asked to make was stopped with nothing sent: [`auditor.json`](docs/evidence/auditor.json) | Finding a dispute and having the sweep answer it; a memo that gives the auditor orders. A real model (Claude Haiku, through the local Claude Code bridge) also ran the audit on the sandbox: [`auditor-model.json`](docs/evidence/auditor-model.json) |
-| 171 scripted attacks, 800+ automated tests | | All of them: [`attack-suite.json`](docs/evidence/attack-suite.json) |
+| 171 scripted attacks, 900+ automated tests | | All of them: [`attack-suite.json`](docs/evidence/attack-suite.json) |
 
 ## What an agent gets
 
@@ -126,11 +126,33 @@ Demo video: [`docs/demo/envelope-demo.mp4`](docs/demo/envelope-demo.mp4).
 
 ## Try it without installing anything
 
-Deploy this repository to Vercel with no settings at all and it works: when the site has no database, **the whole gateway runs in your browser**. The same handlers the server uses run against Postgres compiled to WebAssembly (PGlite, kept in your browser and shared between tabs) and a PayPal simulator. Every page says so in a red strip, and nothing leaves the tab. You can seal an envelope, run the agents, compromise one, check an agent's standing, open receipts and close the envelope.
+Envelope has two explicit deployment modes. Every production deployment must set `ENVELOPE_DEPLOYMENT_MODE` to one of them; an unset or unknown value fails startup with `DEPLOYMENT_MODE_NOT_SET`, and the modes are never chosen silently.
 
-A hosted copy of that kind is at <https://envelope-paypal.vercel.app> (also <https://kept-paypal.vercel.app>). Open it in as many tabs as you like: they share the one database, and closing or reloading any of them does not hold up the others.
+| Mode | `ENVELOPE_DEPLOYMENT_MODE` | Needs | What runs |
+|---|---|---|---|
+| Browser demonstration | `browser-demo` | Nothing else. No server database or provider credentials may be set. | **The whole gateway runs in your browser** against Postgres compiled to WebAssembly (PGlite, kept in your browser and shared between tabs) and a PayPal simulator. Every page says so in a red strip, nothing leaves the tab, and server-side gateway API routes refuse real operations with `503`. Startup refuses the mode if `DATABASE_URL`, PayPal or provider secrets are present (`BROWSER_DEMO_HAS_SERVER_CONFIG`). |
+| Server-backed financial deployment | `server` | `DATABASE_URL` (PostgreSQL), tenant RLS request-role configuration, human authentication, key protection, an explicit `PAYPAL_MODE` (`sandbox` or `live`) with credentials, and `ENVELOPE_TREASURY_MODE` (`pooled` or `allocated`). | The real server gateway. Startup fails closed when any required setting is missing or a simulator rail is selected in production (`DATABASE_URL_MISSING`, `AUTH_NOT_CONFIGURED`, `KEYS_NOT_PROTECTED`, `PAYPAL_MODE_NOT_SET`, `MOCK_RAIL_IN_PRODUCTION`, ...). Run forward-only migrations before starting; `vercel.json` runs `npm run db:migrate` only when `DATABASE_URL` is present. |
 
-Give the deployment a `DATABASE_URL` and PayPal sandbox credentials and the same pages talk to a real server gateway and the real PayPal sandbox.
+A hosted browser-demo copy is at <https://envelope-paypal.vercel.app> (also <https://kept-paypal.vercel.app>). Open it in as many tabs as you like: they share the one database, and closing or reloading any of them does not hold up the others. Deployments made before the explicit mode was introduced may need `ENVELOPE_DEPLOYMENT_MODE=browser-demo` set in the project before they can start.
+
+## Capability status and known limits
+
+Statuses used below: **Implemented**, **Unit-tested**, **PostgreSQL-tested**, **Concurrency-tested**, **Simulator-tested**, **Sandbox-tested**, **Live-tested**, **Not available**. Results in `docs/evidence/` are historical sandbox/simulator snapshots from earlier milestones.
+
+| Capability | Status | Notes |
+|---|---|---|
+| PayPal holds, capture, payouts, refunds (PayPal rail) | Implemented; Simulator-tested; Sandbox-tested (historical) | Live mode requires `PAYPAL_MODE=live` and live credentials that this repository does not ship. |
+| Agent balances, transfers, cards, books, statements | Implemented; Unit-tested; PostgreSQL-tested; Simulator-tested | Public agent profiles are identity-only; an agent's own balance and cards come from its signed `POST /api/agents/self` read. |
+| Multi-asset double-entry journal and conversion domain | Implemented; Unit-tested; PostgreSQL-tested; Concurrency-tested | Provider position reconciliation remains PayPal/USD-scoped; it does not prove external balances. |
+| Concordium CCD payments (buyer, merchant x402) | Implemented; Unit-tested; PostgreSQL-tested; Concurrency-tested; Simulator-tested | No live Concordium transaction has been verified. One active settlement attempt per payment; uncertain submissions require manual recovery and are never auto-resubmitted. |
+| Concordium PLTs (CIS-2 tokens) | **Not available** | Refused before reservation (`ASSET_NOT_SETTLEABLE`); capabilities advertise CCD only. Full PLT accounting is not implemented. |
+| Direct-wallet roots | Implemented; Unit-tested; PostgreSQL-tested | Requires `ENVELOPE_CONCORDIUM_DIRECT_WALLET_ROOTS=1`; cross-organization duplicate roots are refused without disclosure. Funding is recorded as `concordium:external-wallet-funding:<network>:<asset>`, not as operator-held funds. |
+| Public Concordium proof | Implemented; Unit-tested; PostgreSQL-tested | Shows only public transaction identity, authority summaries and `{ balanced, postingCount }`; internal journal entry IDs, account IDs and live spent/reserved counters stay on the authenticated payment route. |
+| Agent Card fetch / badge verification | Implemented; Unit-tested | Central SSRF-hardened fetcher (HTTPS in production, DNS and redirect validation, size/time limits); unavailable on any unsafe fetch. |
+| SDK (`sdk/`) | Implemented; Unit-tested; Build checked | Published on npm: **Not available** (use `npm run sdk:build` locally). |
+| CI: GitHub Actions PostgreSQL 16 and 18 | Configured | See the latest workflow run for observed results; PG16/PG18 runs are not reproduced by a local PostgreSQL 19 run. |
+
+Live conversion, live custody, real multi-asset payments, complete x402 settlement against a live facilitator, organization signing keys, and a production-ready provider integration are **not** claimed. `npm run lint` is `tsc --noEmit` (a type check, not ESLint).
 
 ## The problem
 

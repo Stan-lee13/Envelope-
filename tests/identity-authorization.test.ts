@@ -115,8 +115,12 @@ describe("legacy organization map (pure)", () => {
 });
 
 describe("production startup checks (pure)", () => {
-  it("refuses production without authentication or key protection", () => {
-    const problems = productionSecurityProblems({ NODE_ENV: "production" });
+  it("refuses production without an explicit deployment mode", () => {
+    expect(productionSecurityProblems({ NODE_ENV: "production" }).map((p) => p.code)).toContain("DEPLOYMENT_MODE_NOT_SET");
+  });
+
+  it("refuses a server-backed production deployment without authentication or key protection", () => {
+    const problems = productionSecurityProblems({ NODE_ENV: "production", ENVELOPE_DEPLOYMENT_MODE: "server", DATABASE_URL: "postgres://user:pass@db.example/envelope" });
     expect(problems.map((p) => p.code)).toContain("AUTH_NOT_CONFIGURED");
     expect(problems.map((p) => p.code)).toContain("KEYS_NOT_PROTECTED");
   });
@@ -127,7 +131,8 @@ describe("production startup checks (pure)", () => {
 
   it("refuses a development bypass and the mock rail in production", () => {
     const problems = productionSecurityProblems({
-      NODE_ENV: "production", AUTH_SECRET: "x".repeat(40), AUTH_OIDC_ISSUER: "https://idp.example",
+      NODE_ENV: "production", ENVELOPE_DEPLOYMENT_MODE: "server", DATABASE_URL: "postgres://user:pass@db.example/envelope",
+      AUTH_SECRET: "x".repeat(40), AUTH_OIDC_ISSUER: "https://idp.example",
       AUTH_OIDC_CLIENT_ID: "id", AUTH_OIDC_CLIENT_SECRET: "secret", AUTH_URL: "https://app.example",
       ENVELOPE_KEY_SECRET: "y".repeat(30), AUTH_DEV_BYPASS: "1", ENVELOPE_RAIL_PROVIDER: "mock",
     });

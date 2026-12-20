@@ -13,20 +13,65 @@ import { assertAuthConfigured } from "../auth/config";
 import { assertKeyProtection } from "../keystore";
 
 export type StartupProblem = { code: string; detail: string };
+export type DeploymentMode = "browser-demo" | "server";
+
+/**
+ * Explicit deployment mode. Production must choose one; nothing falls back silently.
+ *
+ *   • `browser-demo` — the gateway runs in the browser (PGlite + simulator). No server database or provider
+ *     credential may be configured, and server-side gateway API routes refuse real operations.
+ *   • `server` — server-backed financial deployment. Requires PostgreSQL, tenant role/RLS, authentication, key
+ *     protection, an explicit rail mode and a treasury mode. Fails closed when any is missing.
+ */
+export function deploymentMode(env: Record<string, string | undefined> = process.env): DeploymentMode | null {
+  const raw = (env.ENVELOPE_DEPLOYMENT_MODE ?? "").trim().toLowerCase();
+  return raw === "browser-demo" || raw === "server" ? raw : null;
+}
+
+/** Server-side secrets/credentials that must never be present in the browser-only demo mode. */
+const DEMO_FORBIDDEN_ENV = [
+  "DATABASE_URL", "PAYPAL_CLIENT_ID", "PAYPAL_CLIENT_SECRET", "ENVELOPE_OPERATOR_SECRET", "CRON_SECRET", "AUDITOR_SECRET",
+  "ENVELOPE_CONCORDIUM_FACILITATOR", "ENVELOPE_CONCORDIUM_FACILITATOR_TESTNET", "ENVELOPE_CONCORDIUM_FACILITATOR_MAINNET",
+  "ENVELOPE_CONCORDIUM_SIGNER_URL",
+] as const;
 
 /** Every production problem, without throwing. Useful for a health page and for tests. */
-export function productionSecurityProblems(env: NodeJS.ProcessEnv = process.env): StartupProblem[] {
+export function productionSecurityProblems(env: Record<string, string | undefined> = process.env): StartupProblem[] {
   if (env.NODE_ENV !== "production") return [];
+
+  const mode = deploymentMode(env);
+  if (!mode) {
+    return [{
+      code: "DEPLOYMENT_MODE_NOT_SET",
+      detail: "Set ENVELOPE_DEPLOYMENT_MODE explicitly in production: 'server' for a server-backed financial deployment, or 'browser-demo' for the browser-only PGlite simulator. No silent fallback is allowed.",
+    }];
+  }
+  if (mode === "browser-demo") {
+    const problems: StartupProblem[] = [];
+    const configured = DEMO_FORBIDDEN_ENV.filter((name) => (env[name] ?? "").trim() !== "");
+    if (configured.length) {
+      problems.push({
+        code: "BROWSER_DEMO_HAS_SERVER_CONFIG",
+        detail: `ENVELOPE_DEPLOYMENT_MODE=browser-demo must not have server database or provider credentials configured: ${configured.join(", ")}.`,
+      });
+    }
+    return problems;
+  }
+
   const problems: StartupProblem[] = [];
 
+  if (!(env.DATABASE_URL ?? "").trim()) {
+    problems.push({ code: "DATABASE_URL_MISSING", detail: "ENVELOPE_DEPLOYMENT_MODE=server needs DATABASE_URL. Use browser-demo mode for the no-database simulator." });
+  }
+
   try {
-    assertAuthConfigured(env);
+    assertAuthConfigured(env as NodeJS.ProcessEnv);
   } catch (e) {
     problems.push({ code: "AUTH_NOT_CONFIGURED", detail: (e as Error).message });
   }
 
   try {
-    assertKeyProtection(env);
+    assertKeyProtection(env as NodeJS.ProcessEnv);
   } catch (e) {
     problems.push({ code: "KEYS_NOT_PROTECTED", detail: (e as Error).message });
   }
