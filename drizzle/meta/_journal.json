@@ -212,6 +212,13 @@
       "when": 1813000000000,
       "tag": "0029_concordium_settlement_attempt",
       "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1814000000000,
+      "tag": "0030_execution_foundation",
+      "breakpoints": true
     }
   ]
 }

@@ -23,6 +23,7 @@ import { rail, railMode } from "../rails";
 import { REASON_TEXT } from "../reasons";
 import { demoEnabled, policyFor } from "./route-policy";
 import * as CC from "../concordium/api";
+import * as X from "../execution/engine";
 import * as CV from "../conversion";
 import { concordiumTransactionIdentity, conversionTransactionIdentity, publicTransactionIdentity } from "../accounting/transaction";
 import * as ACC from "../accounting/bridge";
@@ -605,6 +606,58 @@ export const handlers: Record<string, Handler> = {
     const { signed } = z.object({ signed: z.object({ request: z.any(), sig: z.string(), by: z.string() }) }).parse(body);
     const r = await G.revoke(signed as never);
     return { body: { block: { id: r.block.id, revokedAt: r.block.revokedAt }, root: { status: r.root.status, capturedMinor: r.root.capturedMinor, refundedMinor: r.root.refundedMinor, releasedMinor: r.root.releasedMinor } } };
+  },
+
+  // ---- Provider-independent execution: signed authority, execution intent, single-use permit ----
+
+  /** Register a root execution authority signed by its human principal. No provider, no funds. */
+  "POST /api/execution/authorities": async ({ body, scope }) => {
+    const b = z.object({ chain: z.array(z.any()).length(1), orgId: z.string().max(120).optional() }).parse(body);
+    const authority = await X.registerAuthority(b.chain as never, { orgId: scope?.orgId ?? b.orgId ?? null });
+    const status = await X.authorityStatus(authority.rootId);
+    return { status: 201, body: { authority, remaining: status?.blocks ?? [] } };
+  },
+
+  /** Tell the gateway about a narrowed delegation so it can be checked and revoked. */
+  "POST /api/execution/authorities/announce": async ({ body }) => {
+    const { chain } = z.object({ chain: z.array(z.any()).min(2).max(8) }).parse(body);
+    return { body: await X.announceAuthority(chain as never) };
+  },
+
+  /** Revoke an authority block and every block below it (signed by the principal, holder, or granting holder). */
+  "POST /api/execution/authorities/revoke": async ({ body }) => {
+    const { signed } = z.object({ signed: z.object({ request: z.any(), sig: z.string(), by: z.string() }) }).parse(body);
+    return { body: await X.revokeAuthority(signed as never) };
+  },
+
+  /** Budget standing, decisions and attempts, read with the principal's own signed read request. */
+  "POST /api/execution/authorities/:root/status": async ({ params, body }) => {
+    const { signed } = z.object({ signed: z.object({ request: z.any(), sig: z.string(), by: z.string() }) }).parse(body);
+    const status = await X.authorityStatus(params.root!);
+    if (!status) return { status: 404, body: { error: "No such execution authority." } };
+    const ok = signed.by === status.root.raw.body.issuer && (await E.verifyReadSignature(signed as never, "treasury", params.root!));
+    if (!ok) return { status: 401, body: { error: "Sign the status request with the principal's key." } };
+    return { body: status };
+  },
+
+  /** Submit a signed execution intent. Refused, paused for approval, or given a single-use permit. */
+  "POST /api/execution/intents": async ({ body, scope }) => {
+    const b = z.object({ signed: z.object({ intent: z.any(), sig: z.string(), chain: z.array(z.any()).min(1).max(8) }), orgId: z.string().max(120).optional() }).parse(body);
+    const r = await X.submitIntent(b.signed as never, { orgId: scope?.orgId ?? b.orgId ?? null });
+    return { status: r.status === "DENIED" ? 403 : r.status === "AWAITING_APPROVAL" ? 202 : 200, body: r };
+  },
+
+  /** Present a permit to its named execution adapter. A permit can be claimed exactly once. */
+  "POST /api/execution/permits/execute": async ({ body }) => {
+    const b = z.object({ permit: z.object({ permit: z.any(), sig: z.string() }), adapter: z.string().max(80).optional(), metadata: z.record(z.string(), z.any()).optional() }).parse(body);
+    const r = await X.executePermit(b.permit as never, { ...(b.adapter ? { adapterId: b.adapter } : {}), ...(b.metadata ? { metadata: b.metadata } : {}) });
+    return { status: r.ok ? 200 : r.status === "IN_DOUBT" ? 202 : 409, body: r };
+  },
+
+  /** Ask the adapter again about an in-doubt attempt. Never invents an outcome. */
+  "POST /api/execution/attempts/:id/reconcile": async ({ params }) => {
+    const r = await X.reconcileAttempt(params.id!);
+    return { status: r.status === "IN_DOUBT" ? 202 : 200, body: r };
   },
 
   // ---- Concordium: agent identity, badge verification, wallet binding, x402 payments ----
