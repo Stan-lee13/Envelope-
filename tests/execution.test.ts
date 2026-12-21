@@ -78,8 +78,10 @@ d("execution foundation (provider-neutral, local simulation)", async () => {
     // widening the limit, adding a purpose, extending expiry, or raising splits all fail
     await expect(A.splitAuthority(w.rootChain, w.ops, { publicKey: w.rogue.publicKey, label: "rogue" }, caps({ limit: "2000" }))).rejects.toThrow(/narrow/);
     await expect(A.splitAuthority(w.rootChain, w.ops, { publicKey: w.rogue.publicKey, label: "rogue" }, caps({ purposes: ["research", "exfiltration"] }))).rejects.toThrow(/narrow/);
-    // A forged root signature does not verify.
-    const forged = [{ body: w.rootChain[0]!.body, sig: w.rootChain[0]!.sig.slice(0, -2) + "AA" }];
+    // A forged root signature does not verify (change the last character to a different one, so it can never equal the original).
+    const originalSig = w.rootChain[0]!.sig;
+    const forgedSig = originalSig.slice(0, -1) + (originalSig.endsWith("A") ? "B" : "A");
+    const forged = [{ body: w.rootChain[0]!.body, sig: forgedSig }];
     const v = await A.verifyAuthorityChain(forged);
     expect(v.ok).toBe(false);
     expect(v.violations.map((x) => x.code)).toContain("BAD_SIGNATURE");
