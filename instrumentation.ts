@@ -6,9 +6,11 @@
  */
 export async function register() {
   if (process.env.NEXT_RUNTIME && process.env.NEXT_RUNTIME !== "nodejs") return;
-  const { assertProductionSecurity } = await import("./lib/security/startup");
+  const { assertProductionSecurity, deploymentMode } = await import("./lib/security/startup");
   assertProductionSecurity();
-  if (process.env.NODE_ENV === "production") {
+  // Only a server-backed deployment has request-scoped tenant reads to prove. The browser-demo mode has no
+  // server database; its server-side gateway API routes are refused in lib/api/next.ts.
+  if (process.env.NODE_ENV === "production" && deploymentMode() === "server") {
     const { assertTenantRole } = await import("./lib/security/tenant-role");
     await assertTenantRole();
   }

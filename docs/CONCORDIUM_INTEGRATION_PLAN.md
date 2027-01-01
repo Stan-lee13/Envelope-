@@ -193,12 +193,12 @@ All twelve are in `lib/api/route-policy.ts`, and `tests/route-authorization.test
 | `ENVELOPE_CONCORDIUM_REGISTRY_TESTNET` / `_MAINNET` | CIS-8004 contract index. Mainnet defaults to `10082` (CIS-8 `10081`); **testnet has no default** |
 | `ENVELOPE_CONCORDIUM_CIS8_TESTNET` / `_MAINNET` | Optional CIS-8 contract index |
 | `ENVELOPE_CONCORDIUM_CAIP2_TESTNET` / `_MAINNET` | Chain id string. Default `ccd:4221332d34e1694168c2a0c0b3fd0f27` (testnet) and `ccd:9dd9ca4d19e9393877d2c44b70f89acb` (mainnet), from the official CAIP identifiers page. A name like `ccd:testnet` is not a chain id: Concordium uses the first 32 hex characters of the genesis block hash |
-| `ENVELOPE_CONCORDIUM_PLT_TESTNET` / `_MAINNET` | `id:SYMBOL:decimals,...`; decimals are never guessed |
+| `ENVELOPE_CONCORDIUM_PLT_TESTNET` / `_MAINNET` | `id:SYMBOL:decimals,...`; decimals are never guessed. Configured PLTs are refused at payment preparation (`ASSET_NOT_SETTLEABLE`) and reported by `assetProblems`; they are not settleable until full PLT journal accounting exists |
 | `ENVELOPE_CONCORDIUM_REGISTRY_URL` | HTTP reader for CIS-8004 tokens; absent → badge checks report `unavailable` |
 | `ENVELOPE_CONCORDIUM_FACILITATOR_TESTNET` / `_MAINNET` | Facilitator base URL; absent → payments are refused |
 | `ENVELOPE_CONCORDIUM_SIGNER` | `wallet-handoff` (default), `mock`, or anything else → `none` |
 | `ENVELOPE_CONCORDIUM_ALLOW_MOCK_PROOF` | `1` outside production allows the test wallet proof |
-| `ENVELOPE_CONCORDIUM_DIRECT_WALLET_ROOTS` | `1` allows direct-wallet roots |
+| `ENVELOPE_CONCORDIUM_DIRECT_WALLET_ROOTS` | `1` allows direct-wallet root registration; disabled refuses it and does not report the capability |
 | `ENVELOPE_X402_RESOURCE`, `_PRICE_ATOMIC`, `_PAY_TO`, `_ASSET`, `_DESCRIPTION` | The one resource this gateway sells |
 
 Mainnet is never enabled by a default. Payments need a facilitator **and** a signer; without both, every payment

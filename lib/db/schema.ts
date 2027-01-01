@@ -8,6 +8,7 @@ import { sql } from "drizzle-orm";
 import { bigint, bigserial, boolean, check, foreignKey, index, integer, jsonb, numeric, pgTable, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
 import type { Block, Caps, SignedAccount, SignedCard, SignedCharge, SignedPromise, SignedSpend, SignedTransfer, Violation } from "../envelope/core";
 import type { ConversionReceipt } from "../conversion/types";
+import type { AuthorityBlock, ExecutionCaps, ExecutionEvidence, ExecutionReceipt, ExecutionResource, SignedIntent, SignedPermit } from "../execution/types";
 
 const ts = (name: string) => timestamp(name, { withTimezone: true, mode: "date" });
 
@@ -832,6 +833,12 @@ export const concordiumPayments = pgTable("concordium_payments", {
   settlementEntryId: bigint("settlement_entry_id", { mode: "number" }).references(() => journalEntries.id),
   /** Canonical hash of the wallet payload claimed for settlement. Null until claimed. Used to bind a retry to the first payload. */
   settlePayloadHash: text("settle_payload_hash"),
+  /** One active settlement attempt id per payment; null until claimed. */
+  settleAttemptId: text("settle_attempt_id"),
+  /** Settlement phase: claimed (verification pending), verified (settlement not started), submitting (external settle may have started). */
+  settlePhase: text("settle_phase", { enum: ["claimed", "verified", "submitting"] }),
+  /** When the current settlement attempt was claimed. Used with settlePhase to resume an abandoned attempt safely. */
+  settleClaimedAt: ts("settle_claimed_at"),
   problems: jsonb("problems").$type<Array<{ code: string; detail: string }>>().notNull().default([]),
   createdAt: ts("created_at").notNull().defaultNow(),
   submittedAt: ts("submitted_at"),
@@ -1174,3 +1181,94 @@ export type ConversionReviewRow = typeof conversionReviews.$inferSelect;
 export type ConcordiumIdentity = typeof concordiumIdentities.$inferSelect;
 export type ConcordiumWalletBinding = typeof concordiumWalletBindings.$inferSelect;
 export type ConcordiumPayment = typeof concordiumPayments.$inferSelect;
+
+// ---------------------------------------------------------------------------
+// Provider-independent execution foundation (migration 0030).
+//
+// A signed authority chain (narrow only), a signed execution intent, a single-use
+// signed execution permit and the attempt that records what an execution adapter
+// actually did. Amounts are exact decimal integers in atomic units or resource
+// units, stored as numeric strings, never floats. No provider is named here.
+// ---------------------------------------------------------------------------
+
+/** Every block of a signed execution authority chain that the gateway has seen. */
+export const executionAuthorities = pgTable("execution_authorities", {
+  id: text("id").primaryKey(),
+  rootId: text("root_id").notNull(),
+  orgId: text("org_id").references(() => organizations.id),
+  parentId: text("parent_id"),
+  depth: integer("depth").notNull(),
+  hash: text("hash").notNull(),
+  holder: text("holder").notNull(),
+  holderLabel: text("holder_label").notNull(),
+  caps: jsonb("caps").$type<ExecutionCaps>().notNull(),
+  raw: jsonb("raw").$type<AuthorityBlock>().notNull(),
+  /** Held for intents whose permit was issued and whose attempt has not been finalized. */
+  reservedUnits: numeric("reserved_units", { precision: 38, scale: 0 }).notNull().default("0"),
+  /** Finalized actual cost of executed attempts through this block (its own and its descendants'). */
+  spentUnits: numeric("spent_units", { precision: 38, scale: 0 }).notNull().default("0"),
+  revokedAt: ts("revoked_at"),
+  revokedBy: text("revoked_by"),
+  firstSeenAt: ts("first_seen_at").notNull().defaultNow(),
+}, (t) => [
+  index("execution_authorities_root").on(t.rootId, t.depth),
+]);
+
+export const EXECUTION_INTENT_STATES = ["DENIED", "AWAITING_APPROVAL", "PERMIT_ISSUED", "EXECUTING", "EXECUTED", "FAILED", "IN_DOUBT", "RECONCILED"] as const;
+export type ExecutionIntentState = (typeof EXECUTION_INTENT_STATES)[number];
+
+/** A provider-neutral request for authority: verified, decided, and (if allowed) given a permit. */
+export const executionIntents = pgTable("execution_intents", {
+  id: text("id").primaryKey(),
+  rootId: text("root_id").notNull().references(() => executionAuthorities.id),
+  orgId: text("org_id").references(() => organizations.id),
+  leafId: text("leaf_id").notNull(),
+  chainIds: jsonb("chain_ids").$type<string[]>().notNull(),
+  /** SHA-256 of the signed intent body: the same request is never authorized twice. */
+  requestHash: text("request_hash").notNull().unique(),
+  signed: jsonb("signed").$type<SignedIntent>().notNull(),
+  action: text("action").notNull(),
+  resource: jsonb("resource").$type<ExecutionResource>().notNull(),
+  maxUnits: numeric("max_units", { precision: 38, scale: 0 }).notNull(),
+  counterparty: jsonb("counterparty").$type<{ type: string; id: string; rail?: string }>().notNull(),
+  purpose: text("purpose").notNull(),
+  scope: text("scope"),
+  status: text("status", { enum: EXECUTION_INTENT_STATES }).notNull(),
+  reasons: jsonb("reasons").$type<ExecutionViolation[]>().notNull().default([]),
+  permitHash: text("permit_hash").unique(),
+  adapter: text("adapter"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [
+  index("execution_intents_root").on(t.rootId, t.createdAt),
+  index("execution_intents_org").on(t.orgId, t.createdAt),
+]);
+
+/** One execution attempt: permit issued, executor called, evidence and reconciliation recorded. */
+export const executionAttempts = pgTable("execution_attempts", {
+  id: text("id").primaryKey(),
+  intentId: text("intent_id").notNull().references(() => executionIntents.id),
+  rootId: text("root_id").notNull(),
+  orgId: text("org_id").references(() => organizations.id),
+  executionRef: text("execution_ref").notNull().unique(),
+  permitId: text("permit_id").notNull().unique(),
+  permit: jsonb("permit").$type<SignedPermit>().notNull(),
+  /** SHA-256 of the signed permit: binds the stored attempt to the exact permit presented. */
+  permitHash: text("permit_hash").notNull(),
+  adapter: text("adapter").notNull(),
+  status: text("status", { enum: EXECUTION_INTENT_STATES }).notNull(),
+  reservedUnits: numeric("reserved_units", { precision: 38, scale: 0 }).notNull(),
+  actualUnits: numeric("actual_units", { precision: 38, scale: 0 }),
+  evidence: jsonb("evidence").$type<ExecutionEvidence | null>(),
+  reconciliation: jsonb("reconciliation").$type<{ outcome: "executed" | "failed" | "unknown"; at: string; note: string; evidence?: ExecutionEvidence | null } | null>(),
+  receipt: jsonb("receipt").$type<ExecutionReceipt | null>(),
+  createdAt: ts("created_at").notNull().defaultNow(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+}, (t) => [
+  index("execution_attempts_root").on(t.rootId, t.createdAt),
+  index("execution_attempts_intent").on(t.intentId),
+]);
+
+export type ExecutionViolation = { code: string; at: string | null; detail: string };
+export type ExecutionAuthorityRow = typeof executionAuthorities.$inferSelect;
+export type ExecutionIntentRow = typeof executionIntents.$inferSelect;
+export type ExecutionAttemptRow = typeof executionAttempts.$inferSelect;

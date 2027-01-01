@@ -68,7 +68,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: npm
 
       - name: Install from the lockfile
@@ -109,7 +109,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npx vitest run tests/concurrency.postgres.test.ts --reporter=verbose --reporter=json --outputFile=/tmp/concurrency.json 2>&1 | tee /tmp/concurrency.log
+          # Runs every concurrency suite, including the Concordium settlement-claim, recovery and reverse suites.
+          npm run test:concurrency -- --reporter=verbose --reporter=json --outputFile=/tmp/concurrency.json 2>&1 | tee /tmp/concurrency.log
           # A skipped suite is not a pass: every concurrency test must have run and passed. The suite replaces
           # itself with a single "is not being exercised in this run" test when the server or pool is not real.
           node -e '

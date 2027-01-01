@@ -23,6 +23,7 @@ import { rail, railMode } from "../rails";
 import { REASON_TEXT } from "../reasons";
 import { demoEnabled, policyFor } from "./route-policy";
 import * as CC from "../concordium/api";
+import * as X from "../execution/engine";
 import * as CV from "../conversion";
 import { concordiumTransactionIdentity, conversionTransactionIdentity, publicTransactionIdentity } from "../accounting/transaction";
 import * as ACC from "../accounting/bridge";
@@ -251,7 +252,10 @@ export const handlers: Record<string, Handler> = {
     const chainBlocks = payment.chainIds?.length
       ? await db.select().from(blocks).where(inArray(blocks.id, payment.chainIds))
       : [];
-    let journal: { entryId: number; kind: string; ref: string; postings: Array<{ accountId: string; assetId: string; atomic: string }>; balanced: boolean } | null = null;
+    // Public proof contract: enough to verify the signed authority and the chain transaction, and deliberately
+    // no private organization accounting records. No journal entry id, ledger account id, private reference or
+    // raw posting; no live spent/reserved counters. Balanced is a designed public verification result only.
+    let journal: { balanced: boolean; postingCount: number } | null = null;
     if (typeof payment.settlementEntryId === "number") {
       const entry = await db.query.journalEntries.findFirst({ where: eq(journalEntries.id, payment.settlementEntryId) });
       if (entry) {
@@ -259,10 +263,10 @@ export const handlers: Record<string, Handler> = {
         const sums = new Map<string, bigint>();
         for (const p of postings) sums.set(p.assetId, (sums.get(p.assetId) ?? 0n) + BigInt(String(p.atomic)));
         const balanced = postings.length > 0 && [...sums.values()].every((v) => v === 0n);
-        journal = { entryId: entry.id, kind: entry.kind, ref: entry.ref, postings: postings.map((p) => ({ accountId: p.accountId, assetId: p.assetId, atomic: String(p.atomic) })), balanced };
+        journal = { balanced, postingCount: postings.length };
       }
     }
-    return { body: { scope: "public", payment: { id: payment.id, direction: payment.direction, status: payment.status, network: payment.network, asset: { id: payment.assetId, symbol: payment.assetSymbol, decimals: payment.decimals }, amountAtomic: payment.amountAtomic, transaction: payment.transactionHash, finality: payment.finality, createdAt: payment.createdAt, finalizedAt: payment.finalizedAt }, transaction: publicTransactionIdentity(tx), receipt: payment.receipt ?? null, authority: { rootId: payment.rootId, chainIds: payment.chainIds ?? [], blocks: chainBlocks.map((b) => ({ id: b.id, holder: b.holderLabel, limit: b.caps?.limit ?? null, spent: b.spentMinor, reserved: b.reservedMinor })) }, journal } };
+    return { body: { scope: "public", payment: { id: payment.id, direction: payment.direction, status: payment.status, network: payment.network, asset: { id: payment.assetId, symbol: payment.assetSymbol, decimals: payment.decimals }, amountAtomic: payment.amountAtomic, transaction: payment.transactionHash, finality: payment.finality, createdAt: payment.createdAt, finalizedAt: payment.finalizedAt }, transaction: publicTransactionIdentity(tx), receipt: payment.receipt ?? null, authority: { rootId: payment.rootId, chainIds: payment.chainIds ?? [], blocks: chainBlocks.map((b) => ({ id: b.id, holder: b.holderLabel, limit: b.caps?.limit ?? null, currency: b.caps?.currency ?? null, notAfter: b.caps?.notAfter ?? null })) }, journal } };
   },
 
   "GET /api/agents": async () => ({ body: { agents: await G.recentAgents(12) } }),
@@ -279,6 +283,26 @@ export const handlers: Record<string, Handler> = {
     if (!p) return { status: 404, body: { error: "No agent with that key has been seen by this gateway." } };
     // Public identity only: balances, ledger, limits, refused requests and card terms belong to the organization.
     return { body: { ...p, mode: railMode(), demo: await isDemoAgent(key), bankDemo: await isBankDemoAgent(key) } };
+  },
+
+  /**
+   * An agent's own operational view: balance, cards and receiving details. Signed by the agent's own key, because
+   * these are private to the agent (the public profile is identity only). A signed read is not a session.
+   */
+  "POST /api/agents/self": async ({ body }) => {
+    const p = z.object({ signed: z.object({ request: z.any(), sig: z.string(), by: z.string().regex(KEY) }) }).safeParse(body);
+    if (!p.success) return { status: 401, body: { error: "Sign the request with the agent's own key." } };
+    const key = p.data.signed.by;
+    if (p.data.signed.request?.subject !== key || !(await E.verifyReadSignature(p.data.signed as never, "treasury", key))) {
+      return { status: 401, body: { error: "A signed read may only read the agent that signed it." } };
+    }
+    const full = await G.agentProfile(key);
+    if (!full) return { status: 404, body: { error: "No agent with that key has been seen by this gateway." } };
+    return { body: {
+      key: full.key, account: full.account, label: full.label, receives: full.receives, balance: full.balance,
+      balanceMinor: full.balance?.minor ?? null, balanceFrozen: full.balance?.frozen ?? false, perPaymentMinor: full.balance?.perPaymentMinor ?? null,
+      cards: await B.cardsOf(key),
+    } };
   },
 
   /** An agent's record, signed by the gateway so the agent can show it to anyone. */
@@ -584,6 +608,58 @@ export const handlers: Record<string, Handler> = {
     return { body: { block: { id: r.block.id, revokedAt: r.block.revokedAt }, root: { status: r.root.status, capturedMinor: r.root.capturedMinor, refundedMinor: r.root.refundedMinor, releasedMinor: r.root.releasedMinor } } };
   },
 
+  // ---- Provider-independent execution: signed authority, execution intent, single-use permit ----
+
+  /** Register a root execution authority signed by its human principal. No provider, no funds. */
+  "POST /api/execution/authorities": async ({ body, scope }) => {
+    const b = z.object({ chain: z.array(z.any()).length(1), orgId: z.string().max(120).optional() }).parse(body);
+    const authority = await X.registerAuthority(b.chain as never, { orgId: scope?.orgId ?? b.orgId ?? null });
+    const status = await X.authorityStatus(authority.rootId);
+    return { status: 201, body: { authority, remaining: status?.blocks ?? [] } };
+  },
+
+  /** Tell the gateway about a narrowed delegation so it can be checked and revoked. */
+  "POST /api/execution/authorities/announce": async ({ body }) => {
+    const { chain } = z.object({ chain: z.array(z.any()).min(2).max(8) }).parse(body);
+    return { body: await X.announceAuthority(chain as never) };
+  },
+
+  /** Revoke an authority block and every block below it (signed by the principal, holder, or granting holder). */
+  "POST /api/execution/authorities/revoke": async ({ body }) => {
+    const { signed } = z.object({ signed: z.object({ request: z.any(), sig: z.string(), by: z.string() }) }).parse(body);
+    return { body: await X.revokeAuthority(signed as never) };
+  },
+
+  /** Budget standing, decisions and attempts, read with the principal's own signed read request. */
+  "POST /api/execution/authorities/:root/status": async ({ params, body }) => {
+    const { signed } = z.object({ signed: z.object({ request: z.any(), sig: z.string(), by: z.string() }) }).parse(body);
+    const status = await X.authorityStatus(params.root!);
+    if (!status) return { status: 404, body: { error: "No such execution authority." } };
+    const ok = signed.by === status.root.raw.body.issuer && (await E.verifyReadSignature(signed as never, "treasury", params.root!));
+    if (!ok) return { status: 401, body: { error: "Sign the status request with the principal's key." } };
+    return { body: status };
+  },
+
+  /** Submit a signed execution intent. Refused, paused for approval, or given a single-use permit. */
+  "POST /api/execution/intents": async ({ body, scope }) => {
+    const b = z.object({ signed: z.object({ intent: z.any(), sig: z.string(), chain: z.array(z.any()).min(1).max(8) }), orgId: z.string().max(120).optional() }).parse(body);
+    const r = await X.submitIntent(b.signed as never, { orgId: scope?.orgId ?? b.orgId ?? null });
+    return { status: r.status === "DENIED" ? 403 : r.status === "AWAITING_APPROVAL" ? 202 : 200, body: r };
+  },
+
+  /** Present a permit to its named execution adapter. A permit can be claimed exactly once. */
+  "POST /api/execution/permits/execute": async ({ body }) => {
+    const b = z.object({ permit: z.object({ permit: z.any(), sig: z.string() }), adapter: z.string().max(80).optional(), metadata: z.record(z.string(), z.any()).optional() }).parse(body);
+    const r = await X.executePermit(b.permit as never, { ...(b.adapter ? { adapterId: b.adapter } : {}), ...(b.metadata ? { metadata: b.metadata } : {}) });
+    return { status: r.ok ? 200 : r.status === "IN_DOUBT" ? 202 : 409, body: r };
+  },
+
+  /** Ask the adapter again about an in-doubt attempt. Never invents an outcome. */
+  "POST /api/execution/attempts/:id/reconcile": async ({ params }) => {
+    const r = await X.reconcileAttempt(params.id!);
+    return { status: r.status === "IN_DOUBT" ? 202 : 200, body: r };
+  },
+
   // ---- Concordium: agent identity, badge verification, wallet binding, x402 payments ----
 
   /** The Agent Card for one agent: public, curated, and the exact bytes a registry hashes. */
@@ -598,7 +674,7 @@ export const handlers: Record<string, Handler> = {
   "POST /api/concordium/bindings": CC.createBinding,
   /** Present both proofs against one challenge. */
   "POST /api/concordium/bindings/verify": CC.verifyBinding,
-  "POST /api/concordium/roots": async ({ body, scope }) => scope ? { body: await CC.registerDirectWalletRootEndpoint(body as { chain: unknown; principalName?: string; title?: string }, scope.orgId) } : NO_SESSION,
+  "POST /api/concordium/roots": async ({ body, scope }) => scope ? CC.registerDirectWalletRootEndpoint(body as { chain: unknown; principalName?: string; title?: string }, scope.orgId) : NO_SESSION,
   /** Record a registration the gateway itself read from the registry and checked. */
   "POST /api/concordium/identities": CC.recordIdentity,
   /** Verify a signed Concordium payment intent, reserve the budget, and ask the signer for a proposal. */

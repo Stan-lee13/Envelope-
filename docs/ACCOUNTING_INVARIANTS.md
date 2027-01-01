@@ -27,6 +27,13 @@ Each invariant below states where it is enforced and which test proves it. "Serv
 | 20 | Historical records and existing PayPal/USD behaviour are unchanged | Additive migrations 0019–0021; no edits to existing tables/functions | `scripts/migration-upgrade-check.mjs` checks; existing suite (see implementation report for measured results) |
 | 21 | Concurrent reversals by different references cannot both succeed | Advisory lock on `asset-journal-reversal|org|entry` plus unique partial index; loser gets a clean 409 | `asset-concurrency.postgres.test.ts` › two concurrent reversals: exactly one succeeds, other `already reversed` |
 
+## Concordium settlement accounting (added with settlement-attempt protocol)
+
+- **Unsupported assets are refused before money moves.** `preparePayment` rejects configured PLTs with `422 ASSET_NOT_SETTLEABLE`; `capabilities().assets` lists CCD only and `assetProblems` reports PLTs. Only native CCD has a journal posting path (`concordiumRegistryAssetId`).
+- **External direct-wallet funding is not operator money.** When a direct-wallet CCD settlement posts, the funding leg uses the explicitly labelled account `concordium:external-wallet-funding:<network>:<asset>` with metadata `fundingSource: "external-direct-wallet"`, `custody: "none"`. It is a bookkeeping contra-account for an external wallet event, not a claim that Envelope holds the funds; owner liability/expense postings are unchanged.
+- **One settlement attempt per payment.** Migration `0029` adds `settle_attempt_id`, `settle_phase` (`claimed` | `verified` | `submitting`) and `settle_claimed_at`; a claim is an exclusive conditional update on `settle_payload_hash IS NULL`. Same-hash arrivals read the existing state; a different hash is refused. After phase `submitting` with no transaction hash, no automatic resubmission occurs; the payment is reported `in_doubt` and needs manual recovery. See `tests/concordium-settlement-claim.postgres.test.ts`.
+- **Provider reconciliation does not prove chain balances.** Journal reconciliation proves the internal journal invariants only; it does not prove external chain balances or finality.
+
 ## What is not yet enforced (stated plainly)
 
 - **Per-entry balance is now enforced in the database** by migration `0020`'s deferred constraint trigger

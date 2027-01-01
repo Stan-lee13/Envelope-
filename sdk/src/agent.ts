@@ -337,7 +337,19 @@ export class Agent extends Party {
   }
 
   /** This agent's balance and recent ledger; null if it has no account that keeps one. */
-  async balance(): Promise<Balance | null> { const p = await this.profile(); if (!p) return null; const x = p as unknown as { balanceMinor?: number | null; balanceFrozen?: boolean; perPaymentMinor?: number | null }; if (x.balanceMinor == null) return null; return { minor: x.balanceMinor, frozen: Boolean(x.balanceFrozen), perPaymentMinor: x.perPaymentMinor ?? null, perDayMinor: null, ledger: [] }; }
+  /** This agent's own operational view, signed with its key. Private fields are not on the public profile. */
+  async selfProfile(): Promise<Record<string, unknown> | null> {
+    try { return await this.gateway.self(await E.signRead(this.key, "treasury", this.publicKey)); } catch (e) { if (e instanceof EnvelopeError && e.status === 404) return null; throw e; }
+  }
+
+  async balance(): Promise<Balance | null> {
+    const p = await this.selfProfile();
+    if (!p) return null;
+    if (p.balance) return p.balance as Balance;
+    const x = p as { balanceMinor?: number | null; balanceFrozen?: boolean; perPaymentMinor?: number | null };
+    if (x.balanceMinor == null) return null;
+    return { minor: x.balanceMinor, frozen: Boolean(x.balanceFrozen), perPaymentMinor: x.perPaymentMinor ?? null, perDayMinor: null, ledger: [] };
+  }
 
   /**
    * Send money out of this agent's own balance. To another agent's account (acct:xxxx-xxxx-xxxx) it
@@ -377,7 +389,7 @@ export class Agent extends Party {
     return this.gateway.issueCard(await E.signCard(this.key, { merchant: text(p.merchant, "merchant", 40), label: text(p.label, "label", 60), perCharge: toMinor(p.perCharge, "perCharge"), maxCharges, every: Math.round(every), life: Math.round(life) }));
   }
   /** The cards this agent has issued, newest first. */
-  async cards(): Promise<Card[]> { return (await this.profile())?.cards ?? []; }
+  async cards(): Promise<Card[]> { return ((await this.selfProfile())?.cards as Card[] | undefined) ?? []; }
 
   // ───────────────────────────── what it can show and check ─────────────────────────────
 

@@ -110,10 +110,11 @@ const READ_TOOLS: Tool[] = [
     description: "Show the balance of THIS agent's own account (money it has earned and kept), whether its owner has frozen it, the most it may pay at once, and its recent ledger. Call this before sending money from the balance.",
     inputSchema: NONE,
     async run() {
-      const p = await (await me()).profile();
+      const p = await (await me()).selfProfile();
       if (!p?.balance) return `${AGENT} has no account that keeps a balance. Its owner opens one with: agent.ts open-account --hold.`;
-      const b = p.balance;
-      return [`Balance ${usd(b.minor)}${b.frozen ? " (FROZEN by the owner: nothing can leave)" : ""}${b.perPaymentMinor ? `; at most ${usd(b.perPaymentMinor)} per payment` : ""}. You are paid as ${p.receives!.payee}.`, ...b.ledger.slice(0, 12).map((l) => `${l.deltaMinor < 0 ? "-" : "+"}${usd(Math.abs(l.deltaMinor))} ${l.kind} ${l.counterparty ?? ""} → ${usd(l.balanceAfterMinor)}`)].join("\n");
+      const b = p.balance as { minor: number; frozen: boolean; perPaymentMinor: number | null; ledger: Array<{ deltaMinor: number; kind: string; counterparty: string | null; balanceAfterMinor: number }> };
+      const receives = p.receives as { payee: string };
+      return [`Balance ${usd(b.minor)}${b.frozen ? " (FROZEN by the owner: nothing can leave)" : ""}${b.perPaymentMinor ? `; at most ${usd(b.perPaymentMinor)} per payment` : ""}. You are paid as ${receives.payee}.`, ...b.ledger.slice(0, 12).map((l) => `${l.deltaMinor < 0 ? "-" : "+"}${usd(Math.abs(l.deltaMinor))} ${l.kind} ${l.counterparty ?? ""} → ${usd(l.balanceAfterMinor)}`)].join("\n");
     },
   },
   {

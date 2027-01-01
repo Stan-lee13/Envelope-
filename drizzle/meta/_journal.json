@@ -205,6 +205,20 @@
       "tag": "0028_concordium_settlement_entry_fk",
       "breakpoints": true,
       "hash": "d7456dacb3eae34b81ed6f1d6f0d017dd27b4a504eb08d53c49738fe35dd74bc"
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1813000000000,
+      "tag": "0029_concordium_settlement_attempt",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1814000000000,
+      "tag": "0030_execution_foundation",
+      "breakpoints": true
     }
   ]
 }
